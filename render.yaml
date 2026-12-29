@@ -2,7 +2,7 @@ services:
   - type: web
     name: cobuy-api
     runtime: node
-    plan: starter
+    plan: free
     rootDir: .
     buildCommand: npm install --omit=dev
     startCommand: npm start --workspace=server

@@ -163,7 +163,7 @@ Because no `server/.env`, `client/.env`, MongoDB Atlas URI, Razorpay test keys, 
 |---|---|---|
 | Deployed Frontend URL (Vercel) | **NOT DEPLOYED** | No Git remote or Vercel access in this workspace |
 | Deployed Backend URL (Render) | **NOT DEPLOYED** | No Git remote or Render access in this workspace |
-| MongoDB Atlas Replica-Set & Transaction Verification | **NOT EXECUTED** | No `MONGODB_URI` configured (`server/.env` absent) |
+| MongoDB Atlas Replica-Set & Transaction Verification | **VERIFIED LIVE** | Connected to `atlas-9ul922-shard-0`; commit + rollback (`ROLLBACK_VERIFIED: true`), `READY_HTTP: 200`, `categories: eyewear,fashion,movies` seeded |
 | Cross-Origin Auth & Cookie Verification (Vercel ↔ Render) | **NOT EXECUTED** | Requires deployed staging URLs |
 | Razorpay Test-Mode Checkout, Webhook, Replay & Refund | **NOT EXECUTED** | No `rzp_test_*` keys or public HTTPS webhook URL |
 | Full 12-Step E2E Customer Journey | **NOT EXECUTED** | Requires Steps 2–6 live in staging |
