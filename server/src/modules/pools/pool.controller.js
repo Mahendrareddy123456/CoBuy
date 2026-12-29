@@ -1,0 +1,693 @@
+import crypto from 'node:crypto';
+import mongoose from 'mongoose';
+import {
+  CATEGORY_SLUGS,
+  OFFER_VERIFICATION_STATUSES,
+  PARTICIPANT_STATUSES,
+  POOL_STATUSES,
+  POOL_TRANSITIONS,
+  USER_ROLES,
+} from '@cobuy/shared';
+import {
+  Category,
+  InventoryReservation,
+  Offer,
+  Pool,
+  PoolEvent,
+  PoolParticipant,
+  Product,
+  User,
+} from '../../models/index.js';
+import { ApiError } from '../../utils/ApiError.js';
+import { asyncHandler } from '../../utils/asyncHandler.js';
+import { runInTransaction, withSession } from '../../utils/transaction.js';
+import { computePoolPricing } from '../../services/pricing.service.js';
+import { emitToPool, SOCKET_EVENTS } from '../../sockets/index.js';
+import { recordAuditLog } from '../../services/audit.service.js';
+import {
+  createPoolSchema,
+  joinPoolSchema,
+  lockPoolSchema,
+} from './pool.validators.js';
+
+function parseOrThrow(schema, payload) {
+  const parsed = schema.safeParse(payload);
+  if (!parsed.success) {
+    throw ApiError.badRequest(
+      'Validation failed',
+      parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      'VALIDATION_ERROR'
+    );
+  }
+  return parsed.data;
+}
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function assertValidTransition(fromStatus, toStatus) {
+  const allowed = POOL_TRANSITIONS[fromStatus] || [];
+  if (!allowed.includes(toStatus)) {
+    throw ApiError.conflict(
+      `Invalid pool status transition: ${fromStatus} -> ${toStatus}`,
+      'INVALID_POOL_TRANSITION'
+    );
+  }
+}
+
+async function getActiveReservedQuantity(productId, session) {
+  // Expire stale holds opportunistically so abandoned reservations never block real buyers.
+  if (typeof InventoryReservation.updateMany === 'function') {
+    await withSession(
+      InventoryReservation.updateMany(
+        {
+          productId,
+          status: 'RESERVED',
+          expiresAt: { $lte: new Date() },
+        },
+        { $set: { status: 'EXPIRED' } }
+      ),
+      session
+    ).catch(() => {});
+  }
+
+  const activeHolds = await withSession(
+    InventoryReservation.find({
+      productId,
+      status: 'RESERVED',
+      expiresAt: { $gt: new Date() },
+    }).select('quantity'),
+    session
+  );
+
+  if (!Array.isArray(activeHolds)) return 0;
+  return activeHolds.reduce((sum, hold) => sum + (hold.quantity || 0), 0);
+}
+
+async function validateProductEligibility({ product, offer, quantity, session = null }) {
+  if (!product || !product.isActive) {
+    throw ApiError.badRequest('Selected product is unavailable', null, 'PRODUCT_UNAVAILABLE');
+  }
+  if (product.categorySlug !== offer.categorySlug) {
+    throw ApiError.badRequest(
+      `Product category (${product.categorySlug}) does not match offer category (${offer.categorySlug})`,
+      null,
+      'CATEGORY_MISMATCH'
+    );
+  }
+  if (
+    product.categorySlug === CATEGORY_SLUGS.MOVIES &&
+    product.movieDetails?.bookingExpiresAt &&
+    new Date(product.movieDetails.bookingExpiresAt).getTime() <= Date.now()
+  ) {
+    throw ApiError.conflict('Movie ticket booking window has expired', 'BOOKING_EXPIRED');
+  }
+
+  const reservedQty = await getActiveReservedQuantity(product._id, session);
+  const availableStock = Math.max(0, product.stockQuantity - reservedQty);
+  if (availableStock < quantity) {
+    throw ApiError.conflict(
+      `Insufficient stock/tickets available (requested ${quantity}, available ${availableStock}, reserved ${reservedQty})`,
+      'INSUFFICIENT_STOCK'
+    );
+  }
+}
+
+async function enrichPoolCards(pools) {
+  if (pools.length === 0) return [];
+  const creatorIds = [...new Set(pools.map((p) => String(p.creatorId)))];
+  const offerIds = [...new Set(pools.map((p) => String(p.offerId)))];
+
+  const [creators, offers] = await Promise.all([
+    User.find({ _id: { $in: creatorIds } }).select('name isOfferHolderVerified').lean(),
+    Offer.find({ _id: { $in: offerIds } }).select('title offerType discountPercent verificationStatus').lean(),
+  ]);
+
+  const creatorMap = new Map(creators.map((u) => [String(u._id), u]));
+  const offerMap = new Map(offers.map((o) => [String(o._id), o]));
+
+  return pools.map((pool) => {
+    const creator = creatorMap.get(String(pool.creatorId));
+    const offer = offerMap.get(String(pool.offerId));
+    const availableSlots = Math.max(0, pool.maxParticipants - pool.currentParticipants);
+    const estimatedPerParticipantPaise =
+      pool.currentParticipants > 0
+        ? Math.round(
+            Math.max(0, (pool.estimatedOriginalTotalPaise || 0) - (pool.estimatedSavingsPaise || 0)) /
+              pool.currentParticipants
+          )
+        : 0;
+
+    return {
+      ...pool,
+      availableSlots,
+      estimatedPerParticipantPaise,
+      creator: creator
+        ? {
+            id: String(creator._id),
+            name: creator.name,
+            isOfferHolderVerified: Boolean(creator.isOfferHolderVerified),
+          }
+        : null,
+      offer: offer
+        ? {
+            id: String(offer._id),
+            title: offer.title,
+            offerType: offer.offerType,
+            discountPercent: offer.discountPercent,
+            verificationStatus: offer.verificationStatus,
+          }
+        : null,
+    };
+  });
+}
+
+/**
+ * Public Live Feed search with pagination, sorting, and multi-attribute filtering.
+ */
+export const listPools = asyncHandler(async (req, res) => {
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 12));
+  const skip = (page - 1) * limit;
+
+  const filter = {
+    status: { $in: [POOL_STATUSES.OPEN, POOL_STATUSES.FULL, POOL_STATUSES.AWAITING_PAYMENT] },
+    expiresAt: { $gt: new Date() },
+  };
+
+  if (req.query.category && req.query.category !== 'all') {
+    filter.categorySlug = String(req.query.category).trim().toLowerCase();
+  }
+  const city = req.query.city || req.query.location;
+  if (city && city !== 'All Locations') {
+    filter.city = new RegExp(`^${escapeRegex(String(city).trim())}$`, 'i');
+  }
+  if (req.query.verifiedOnly === 'true') {
+    filter.verifiedOfferHolder = true;
+  }
+  if (req.query.availableSlotsOnly === 'true') {
+    filter.status = POOL_STATUSES.OPEN;
+  }
+  if (req.query.offerType && req.query.offerType !== 'all') {
+    const matchingOffers = await Offer.find({ offerType: String(req.query.offerType) })
+      .select('_id')
+      .lean();
+    filter.offerId = { $in: matchingOffers.map((o) => o._id) };
+  }
+  if (req.query.maxBudgetPaise !== undefined && req.query.maxBudgetPaise !== '') {
+    const maxBudget = Number(req.query.maxBudgetPaise);
+    if (Number.isSafeInteger(maxBudget) && maxBudget >= 0) {
+      filter.estimatedOriginalTotalPaise = { $lte: maxBudget * 10 };
+    }
+  }
+  if (req.query.q && String(req.query.q).trim()) {
+    const rx = new RegExp(escapeRegex(String(req.query.q).trim()), 'i');
+    const matchingCreators = await User.find({ name: rx }).select('_id').lean();
+    filter.$or = [
+      { title: rx },
+      { retailer: rx },
+      { brand: rx },
+      { mallOrVenue: rx },
+      { creatorId: { $in: matchingCreators.map((u) => u._id) } },
+    ];
+  }
+
+  const sortMap = {
+    expiring_soon: { expiresAt: 1 },
+    newest: { createdAt: -1 },
+    highest_savings: { estimatedSavingsPaise: -1 },
+    lowest_contribution: { estimatedOriginalTotalPaise: 1 },
+  };
+  const sort = sortMap[req.query.sort] || sortMap.expiring_soon;
+
+  const [rawPools, total] = await Promise.all([
+    Pool.find(filter).sort(sort).skip(skip).limit(limit).lean(),
+    Pool.countDocuments(filter),
+  ]);
+
+  let pools = await enrichPoolCards(rawPools);
+  if (req.query.maxBudgetPaise !== undefined && req.query.maxBudgetPaise !== '') {
+    const maxBudget = Number(req.query.maxBudgetPaise);
+    if (Number.isSafeInteger(maxBudget) && maxBudget >= 0) {
+      pools = pools.filter((p) => p.estimatedPerParticipantPaise <= maxBudget);
+    }
+  }
+
+  res.status(200).json({
+    success: true,
+    data: {
+      pools,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit) || 1,
+      },
+    },
+  });
+});
+
+export const listMyPools = asyncHandler(async (req, res) => {
+  const participations = await PoolParticipant.find({ userId: req.user._id })
+    .select('poolId status isCreator pricingSnapshot')
+    .lean();
+  const poolIds = participations.map((p) => p.poolId);
+  const pools = await Pool.find({
+    $or: [{ _id: { $in: poolIds } }, { creatorId: req.user._id }],
+  })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  const enriched = await enrichPoolCards(pools);
+  res.status(200).json({
+    success: true,
+    data: { pools: enriched, participations },
+  });
+});
+
+export const getPoolDetail = asyncHandler(async (req, res) => {
+  const key = String(req.params.idOrCode || '').trim();
+  const query = mongoose.isValidObjectId(key) ? { _id: key } : { shareCode: key.toUpperCase() };
+
+  const pool = await Pool.findOne(query).lean();
+  if (!pool) {
+    throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
+  }
+
+  const [participants, events, offer, [enriched]] = await Promise.all([
+    PoolParticipant.find({ poolId: pool._id }).sort({ joinedAt: 1 }).lean(),
+    PoolEvent.find({ poolId: pool._id }).sort({ createdAt: -1 }).limit(30).lean(),
+    Offer.findById(pool.offerId).lean(),
+    enrichPoolCards([pool]),
+  ]);
+
+  const previewPricing =
+    offer && participants.length > 0 ? computePoolPricing({ offer, participants }) : null;
+
+  res.status(200).json({
+    success: true,
+    data: {
+      pool: enriched,
+      offer,
+      participants,
+      events,
+      previewPricing,
+    },
+  });
+});
+
+export const createPool = asyncHandler(async (req, res) => {
+  const data = parseOrThrow(createPoolSchema, req.body);
+
+  const result = await runInTransaction(async (session) => {
+    const offer = await withSession(Offer.findById(data.offerId), session);
+    if (!offer || !offer.isActive) {
+      throw ApiError.badRequest('Offer not found or inactive', null, 'INVALID_OFFER');
+    }
+    if (offer.verificationStatus !== OFFER_VERIFICATION_STATUSES.VERIFIED) {
+      throw ApiError.badRequest(
+        'Only verified offers can be used to create a pool',
+        null,
+        'OFFER_NOT_VERIFIED'
+      );
+    }
+    if (new Date(offer.validUntil).getTime() <= Date.now()) {
+      throw ApiError.conflict('Offer has expired', 'OFFER_EXPIRED');
+    }
+    if (data.expiresAt.getTime() > new Date(offer.validUntil).getTime()) {
+      throw ApiError.badRequest(
+        'Pool expiration cannot exceed offer validity window',
+        null,
+        'INVALID_EXPIRATION'
+      );
+    }
+    if (offer.maxParticipants && data.maxParticipants > offer.maxParticipants) {
+      throw ApiError.badRequest(
+        `Pool maxParticipants (${data.maxParticipants}) cannot exceed offer limit (${offer.maxParticipants})`,
+        null,
+        'OFFER_CAPACITY_EXCEEDED'
+      );
+    }
+    if (offer.minParticipants && data.minParticipants < offer.minParticipants) {
+      throw ApiError.badRequest(
+        `Pool minParticipants (${data.minParticipants}) cannot be below offer minimum (${offer.minParticipants})`,
+        null,
+        'OFFER_MIN_NOT_MET'
+      );
+    }
+
+    const product = await withSession(Product.findById(data.productId), session);
+    await validateProductEligibility({ product, offer, quantity: data.quantity, session });
+
+    const category = await withSession(
+      Category.findOne({ slug: offer.categorySlug, isActive: true }),
+      session
+    );
+    if (!category) {
+      throw ApiError.badRequest('Category not active', null, 'INVALID_CATEGORY');
+    }
+
+    const shareCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const originalTotal = product.pricePaise * data.quantity;
+
+    const pool = await Pool.create({
+      shareCode,
+      title: data.title,
+      description: data.description,
+      creatorId: req.user._id,
+      categoryId: category._id,
+      categorySlug: offer.categorySlug,
+      offerId: offer._id,
+      retailer: offer.retailer,
+      brand: offer.brand || product.brand,
+      mallOrVenue: data.mallOrVenue || offer.mallOrVenue || product.mallOrVenue || '',
+      city: data.city || product.city || offer.city || 'Unknown',
+      status: POOL_STATUSES.OPEN,
+      minParticipants: data.minParticipants,
+      maxParticipants: data.maxParticipants,
+      currentParticipants: 1,
+      expiresAt: data.expiresAt,
+      estimatedOriginalTotalPaise: originalTotal,
+      estimatedSavingsPaise: 0,
+      verifiedOfferHolder: Boolean(req.user.isOfferHolderVerified),
+    });
+
+    const participant = await PoolParticipant.create({
+      poolId: pool._id,
+      userId: req.user._id,
+      productId: product._id,
+      quantity: data.quantity,
+      selectedVariant: data.selectedVariant,
+      originalValuePaise: product.pricePaise,
+      status: PARTICIPANT_STATUSES.JOINED,
+      isCreator: true,
+    });
+
+    await InventoryReservation.create({
+      poolId: pool._id,
+      participantId: participant._id,
+      productId: product._id,
+      quantity: data.quantity,
+      status: 'RESERVED',
+      expiresAt: data.expiresAt,
+    });
+
+    await PoolEvent.create({
+      poolId: pool._id,
+      eventType: 'POOL_CREATED',
+      actorId: req.user._id,
+      toStatus: POOL_STATUSES.OPEN,
+      metadata: { shareCode, productId: String(product._id) },
+    });
+
+    return { pool, participant };
+  });
+
+  emitToPool(String(result.pool._id), SOCKET_EVENTS.CAPACITY_UPDATED, {
+    poolId: String(result.pool._id),
+    currentParticipants: 1,
+    maxParticipants: result.pool.maxParticipants,
+    status: result.pool.status,
+  });
+
+  res.status(201).json({
+    success: true,
+    data: result,
+  });
+});
+
+export const joinPool = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw ApiError.badRequest('Invalid pool id', null, 'INVALID_ID');
+  }
+  const data = parseOrThrow(joinPoolSchema, req.body);
+
+  const result = await runInTransaction(async (session) => {
+    const existingPool = await withSession(Pool.findById(id), session);
+    if (!existingPool) {
+      throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
+    }
+    if (existingPool.status !== POOL_STATUSES.OPEN) {
+      throw ApiError.conflict(`Pool is not open for joining (status: ${existingPool.status})`, 'POOL_NOT_OPEN');
+    }
+    if (new Date(existingPool.expiresAt).getTime() <= Date.now()) {
+      throw ApiError.conflict('Pool has expired', 'POOL_EXPIRED');
+    }
+
+    // Prevent duplicate participation
+    const duplicate = await withSession(
+      PoolParticipant.findOne({ poolId: existingPool._id, userId: req.user._id }),
+      session
+    );
+    if (duplicate && duplicate.status !== PARTICIPANT_STATUSES.CANCELLED) {
+      throw ApiError.conflict('You have already joined this pool', 'DUPLICATE_PARTICIPATION');
+    }
+
+    const offer = await withSession(Offer.findById(existingPool.offerId), session);
+    const product = await withSession(Product.findById(data.productId), session);
+    await validateProductEligibility({ product, offer, quantity: data.quantity, session });
+
+    // Atomic capacity guard preventing race-condition over-booking
+    const updatedPool = await Pool.findOneAndUpdate(
+      {
+        _id: existingPool._id,
+        status: POOL_STATUSES.OPEN,
+        $expr: { $lt: ['$currentParticipants', '$maxParticipants'] },
+      },
+      { $inc: { currentParticipants: 1, version: 1 } },
+      { new: true, ...(session ? { session } : {}) }
+    );
+    if (!updatedPool) {
+      throw ApiError.conflict('Pool is already full', 'POOL_FULL');
+    }
+
+    const participant = await PoolParticipant.create({
+      poolId: updatedPool._id,
+      userId: req.user._id,
+      productId: product._id,
+      quantity: data.quantity,
+      selectedVariant: data.selectedVariant,
+      originalValuePaise: product.pricePaise,
+      status: PARTICIPANT_STATUSES.JOINED,
+      isCreator: false,
+    });
+
+    await InventoryReservation.create({
+      poolId: updatedPool._id,
+      participantId: participant._id,
+      productId: product._id,
+      quantity: data.quantity,
+      status: 'RESERVED',
+      expiresAt: updatedPool.expiresAt,
+    });
+
+    const allParticipants = await withSession(
+      PoolParticipant.find({ poolId: updatedPool._id }),
+      session
+    );
+    const pricing = computePoolPricing({ offer, participants: allParticipants });
+
+    if (pricing) {
+      updatedPool.estimatedOriginalTotalPaise = pricing.totalOriginalPaise;
+      updatedPool.estimatedSavingsPaise = pricing.totalSavingsPaise;
+    }
+
+    const becameFull = updatedPool.currentParticipants >= updatedPool.maxParticipants;
+    if (becameFull) {
+      updatedPool.status = POOL_STATUSES.FULL;
+    }
+    await updatedPool.save();
+
+    await PoolEvent.create({
+      poolId: updatedPool._id,
+      eventType: 'PARTICIPANT_JOINED',
+      actorId: req.user._id,
+      fromStatus: POOL_STATUSES.OPEN,
+      toStatus: updatedPool.status,
+      metadata: {
+        participantId: String(participant._id),
+        currentParticipants: updatedPool.currentParticipants,
+      },
+    });
+
+    return { pool: updatedPool, participant, pricing };
+  });
+
+  emitToPool(String(result.pool._id), SOCKET_EVENTS.PARTICIPANT_JOINED, {
+    poolId: String(result.pool._id),
+    currentParticipants: result.pool.currentParticipants,
+    maxParticipants: result.pool.maxParticipants,
+    status: result.pool.status,
+  });
+
+  res.status(201).json({
+    success: true,
+    data: result,
+  });
+});
+
+/**
+ * Locks a pool and captures immutable integer-paise pricing snapshots
+ * on both Pool and every active PoolParticipant (Phase 6 integration).
+ */
+export const lockPool = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw ApiError.badRequest('Invalid pool id', null, 'INVALID_ID');
+  }
+  const data = parseOrThrow(lockPoolSchema, req.body || {});
+
+  const result = await runInTransaction(async (session) => {
+    const pool = await withSession(Pool.findById(id), session);
+    if (!pool) {
+      throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
+    }
+
+    const isAdmin = [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(req.user.role);
+    const isCreator = String(pool.creatorId) === String(req.user._id);
+    if (!isCreator && !isAdmin) {
+      throw ApiError.forbidden('Only the pool creator or an admin can lock this pool');
+    }
+
+    assertValidTransition(pool.status, POOL_STATUSES.LOCKED);
+
+    if (pool.currentParticipants < pool.minParticipants) {
+      throw ApiError.conflict(
+        `Pool requires at least ${pool.minParticipants} participants before locking`,
+        'MIN_PARTICIPANTS_NOT_MET'
+      );
+    }
+
+    const offer = await withSession(Offer.findById(pool.offerId), session);
+    const participants = await withSession(PoolParticipant.find({ poolId: pool._id }), session);
+    const pricing = computePoolPricing({
+      offer,
+      participants,
+      taxPaise: data.taxPaise,
+      shippingPaise: data.shippingPaise,
+      platformFeePaise: data.platformFeePaise,
+    });
+
+    const now = new Date();
+    const paymentDeadlineAt = new Date(now.getTime() + data.paymentDeadlineMinutes * 60_000);
+    const prevStatus = pool.status;
+
+    pool.status = POOL_STATUSES.AWAITING_PAYMENT;
+    pool.lockedAt = now;
+    pool.paymentDeadlineAt = paymentDeadlineAt;
+    pool.estimatedOriginalTotalPaise = pricing.totalOriginalPaise;
+    pool.estimatedSavingsPaise = pricing.totalSavingsPaise;
+    pool.pricingSnapshot = {
+      totalOriginalPaise: pricing.totalOriginalPaise,
+      totalDiscountPaise: pricing.totalDiscountPaise,
+      taxPaise: pricing.taxPaise,
+      shippingPaise: pricing.shippingPaise,
+      platformFeePaise: pricing.platformFeePaise,
+      poolPayablePaise: pricing.poolPayablePaise,
+      confirmedAt: now,
+    };
+    await pool.save();
+
+    for (let i = 0; i < pricing.breakdown.length; i += 1) {
+      const row = pricing.breakdown[i];
+      const participant = participants.find(
+        (p) => String(p._id || p.userId) === String(row.participantKey)
+      );
+      if (participant) {
+        participant.status = PARTICIPANT_STATUSES.PAYMENT_PENDING;
+        participant.pricingSnapshot = {
+          originalValuePaise: row.originalValuePaise,
+          shareRatio: row.shareRatio,
+          discountPaise: row.discountPaise,
+          taxPaise: row.taxPaise,
+          shippingPaise: row.shippingPaise,
+          platformFeePaise: row.platformFeePaise,
+          payablePaise: row.payablePaise,
+          savingsPaise: row.savingsPaise,
+          capturedAt: now,
+        };
+        await participant.save();
+      }
+    }
+
+    await PoolEvent.create({
+      poolId: pool._id,
+      eventType: 'POOL_LOCKED',
+      actorId: req.user._id,
+      fromStatus: prevStatus,
+      toStatus: POOL_STATUSES.AWAITING_PAYMENT,
+      metadata: {
+        poolPayablePaise: pricing.poolPayablePaise,
+        paymentDeadlineAt,
+      },
+    });
+
+    await recordAuditLog({
+      req,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      action: 'POOL_LOCKED',
+      entityType: 'Pool',
+      entityId: pool._id,
+      beforeState: { status: prevStatus },
+      afterState: { status: pool.status, poolPayablePaise: pricing.poolPayablePaise },
+    });
+
+    return { pool, pricing };
+  });
+
+  emitToPool(String(result.pool._id), SOCKET_EVENTS.POOL_LOCKED, {
+    poolId: String(result.pool._id),
+    status: result.pool.status,
+    paymentDeadlineAt: result.pool.paymentDeadlineAt,
+  });
+
+  res.status(200).json({
+    success: true,
+    data: result,
+  });
+});
+
+export const cancelPool = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw ApiError.badRequest('Invalid pool id', null, 'INVALID_ID');
+  }
+
+  const pool = await Pool.findById(id);
+  if (!pool) {
+    throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
+  }
+
+  const isAdmin = [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(req.user.role);
+  const isCreator = String(pool.creatorId) === String(req.user._id);
+  if (!isCreator && !isAdmin) {
+    throw ApiError.forbidden('Only the pool creator or an admin can cancel this pool');
+  }
+
+  assertValidTransition(pool.status, POOL_STATUSES.CANCELLED);
+
+  const prevStatus = pool.status;
+  pool.status = POOL_STATUSES.CANCELLED;
+  await pool.save();
+
+  await InventoryReservation.updateMany(
+    { poolId: pool._id, status: 'RESERVED' },
+    { $set: { status: 'RELEASED' } }
+  );
+
+  await PoolEvent.create({
+    poolId: pool._id,
+    eventType: 'POOL_CANCELLED',
+    actorId: req.user._id,
+    fromStatus: prevStatus,
+    toStatus: POOL_STATUSES.CANCELLED,
+  });
+
+  res.status(200).json({
+    success: true,
+    data: { pool },
+  });
+});

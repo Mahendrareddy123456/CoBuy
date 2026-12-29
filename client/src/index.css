@@ -1,0 +1,17 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-white text-slate-900 font-sans;
+  }
+}
+
+.hero-gradient {
+  background: linear-gradient(135deg, #4338ca 0%, #6d28d9 45%, #2563eb 100%);
+}
