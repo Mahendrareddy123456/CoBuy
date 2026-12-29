@@ -58,7 +58,7 @@ export const env = Object.freeze({
   COOKIE_SAMESITE:
     parsed.data.COOKIE_SAMESITE || (parsed.data.NODE_ENV === 'production' ? 'none' : 'lax'),
   ALLOWED_ORIGINS: parsed.data.CLIENT_ORIGIN.split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean),
   isProd: parsed.data.NODE_ENV === 'production',
   isTest: parsed.data.NODE_ENV === 'test',
