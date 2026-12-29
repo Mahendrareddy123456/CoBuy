@@ -17,6 +17,7 @@ const {
   PoolParticipant,
   PoolEvent,
   InventoryReservation,
+  Notification,
 } = await import('../models/index.js');
 const { signAccessToken } = await import('../utils/tokens.js');
 
@@ -59,6 +60,11 @@ beforeAll(() => {
   jest.spyOn(User, 'findById').mockImplementation((id) =>
     queryable(users.find((u) => String(u._id) === String(id)) || null)
   );
+  jest.spyOn(User, 'find').mockImplementation((filter = {}) => {
+    const ids = filter._id?.$in?.map(String);
+    return queryable(users.filter((u) => !ids || ids.includes(String(u._id))));
+  });
+  jest.spyOn(Notification, 'create').mockImplementation(async (data) => data);
   jest.spyOn(Category, 'findOne').mockImplementation((filter) =>
     queryable(categories.find((c) => c.slug === filter.slug && c.isActive) || null)
   );

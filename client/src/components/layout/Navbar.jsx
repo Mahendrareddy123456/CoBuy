@@ -1,6 +1,7 @@
-import { useState } from 'react';
-import { Link, NavLink } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, NavLink, useLocation } from 'react-router-dom';
 import {
+  Bell,
   MapPin,
   Plus,
   Layers,
@@ -19,6 +20,7 @@ import { POPULAR_LOCATIONS } from '../../config/categories.js';
 import { useAppDispatch, useAppSelector } from '../../app/hooks.js';
 import { setLocation } from '../../features/ui/uiSlice.js';
 import { logoutUser } from '../../features/auth/authSlice.js';
+import { apiClient } from '../../services/api.js';
 
 const NAV_ITEMS = [
   { to: '/feed', label: 'Live Feed', icon: Radio },
@@ -29,10 +31,29 @@ const NAV_ITEMS = [
 
 export function Navbar() {
   const dispatch = useAppDispatch();
+  const routeLocation = useLocation();
   const location = useAppSelector((state) => state.ui.location);
   const user = useAppSelector((state) => state.auth.user);
   const isAdmin = user && [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(user.role);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
+
+  useEffect(() => {
+    if (!user) {
+      setUnreadCount(0);
+      return undefined;
+    }
+    let active = true;
+    apiClient
+      .get('/notifications/my')
+      .then((res) => {
+        if (active) setUnreadCount(res.data?.data?.unreadCount || 0);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user, routeLocation.pathname]);
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
@@ -101,15 +122,30 @@ export function Navbar() {
           ) : null}
 
           {user ? (
-            <button
-              type="button"
-              onClick={() => dispatch(logoutUser())}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-              title={`Signed in as ${user.name}`}
-            >
-              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              Logout
-            </button>
+            <>
+              <Link
+                to="/notifications"
+                aria-label={`Notifications${unreadCount > 0 ? ` (${unreadCount} unread)` : ''}`}
+                className="relative inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-slate-700 hover:bg-slate-50"
+                title="Notifications"
+              >
+                <Bell className="h-4 w-4" aria-hidden="true" />
+                {unreadCount > 0 ? (
+                  <span className="absolute -right-1 -top-1 flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-rose-600 px-1 text-[10px] font-bold text-white">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                ) : null}
+              </Link>
+              <button
+                type="button"
+                onClick={() => dispatch(logoutUser())}
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                title={`Signed in as ${user.name}`}
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                Logout
+              </button>
+            </>
           ) : (
             <Link
               to="/login"
@@ -175,6 +211,27 @@ export function Navbar() {
                 {label}
               </NavLink>
             ))}
+            {user ? (
+              <NavLink
+                to="/notifications"
+                onClick={() => setMobileOpen(false)}
+                className={({ isActive }) =>
+                  `inline-flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium ${
+                    isActive ? 'bg-indigo-50 text-indigo-700' : 'text-slate-700 hover:bg-slate-100'
+                  }`
+                }
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Bell className="h-4 w-4" aria-hidden="true" />
+                  Notifications
+                </span>
+                {unreadCount > 0 ? (
+                  <span className="rounded-full bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                ) : null}
+              </NavLink>
+            ) : null}
             <Link
               to="/post-split"
               onClick={() => setMobileOpen(false)}

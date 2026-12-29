@@ -18,6 +18,7 @@ const {
   PoolEvent,
   InventoryReservation,
   AuditLog,
+  Notification,
 } = await import('../models/index.js');
 const { signAccessToken } = await import('../utils/tokens.js');
 
@@ -85,6 +86,7 @@ beforeAll(() => {
     });
     return queryable(matched);
   });
+  jest.spyOn(Notification, 'create').mockImplementation(async (data) => data);
 
   jest.spyOn(Category, 'findOne').mockImplementation((filter = {}) =>
     queryable(categories.find((c) => c.slug === filter.slug && c.isActive) || null)

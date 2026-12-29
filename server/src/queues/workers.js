@@ -3,7 +3,7 @@ import { PAYMENT_STATUSES, POOL_STATUSES } from '@cobuy/shared';
 import { getRedisClient } from '../config/redis.js';
 import { logger } from '../config/logger.js';
 import { InventoryReservation, Notification, Payment, Pool, PoolEvent } from '../models/index.js';
-import { sendEmail } from '../services/email.service.js';
+import { sendSplitNotificationEmail } from '../services/email.service.js';
 import { QUEUE_NAMES } from './index.js';
 
 const workers = [];
@@ -60,18 +60,29 @@ export function initWorkers() {
   const notifyWorker = new Worker(
     QUEUE_NAMES.NOTIFICATIONS,
     async (job) => {
-      const { userId, type, title, message, email, data = {} } = job.data;
+      const { userId, type, title, message, email, name, ctaLabel, ctaPath, details, data = {} } =
+        job.data;
+      let emailDelivered = false;
+      if (email) {
+        const res = await sendSplitNotificationEmail({
+          email,
+          name: name || 'there',
+          title,
+          message,
+          ctaLabel,
+          ctaPath,
+          details,
+        });
+        emailDelivered = Boolean(res?.delivered);
+      }
       await Notification.create({
         userId,
         type,
         title,
         message,
         data,
-        channel: email ? 'BOTH' : 'IN_APP',
+        channel: emailDelivered ? 'BOTH' : 'IN_APP',
       });
-      if (email) {
-        await sendEmail({ to: email, subject: title, text: message, html: `<p>${message}</p>` });
-      }
     },
     { connection }
   );

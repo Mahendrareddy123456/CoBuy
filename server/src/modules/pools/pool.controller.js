@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import {
   CATEGORY_SLUGS,
+  formatINR,
   OFFER_VERIFICATION_STATUSES,
   PARTICIPANT_STATUSES,
   POOL_STATUSES,
@@ -24,6 +25,7 @@ import { runInTransaction, withSession } from '../../utils/transaction.js';
 import { computePoolPricing } from '../../services/pricing.service.js';
 import { emitToPool, SOCKET_EVENTS } from '../../sockets/index.js';
 import { recordAuditLog } from '../../services/audit.service.js';
+import { buildPoolPath, notifyUsers } from '../../services/notification.service.js';
 import {
   createPoolSchema,
   createRequirementPoolSchema,
@@ -715,7 +717,7 @@ export const joinPool = asyncHandler(async (req, res) => {
       },
     });
 
-    return { pool: updatedPool, participant, pricing };
+    return { pool: updatedPool, participant, pricing, allParticipants, becameFull };
   });
 
   emitToPool(String(result.pool._id), SOCKET_EVENTS.PARTICIPANT_JOINED, {
@@ -725,9 +727,53 @@ export const joinPool = asyncHandler(async (req, res) => {
     status: result.pool.status,
   });
 
+  const poolPath = buildPoolPath(result.pool);
+  await notifyUsers({
+    userIds: [result.pool.creatorId],
+    excludeUserIds: [req.user._id],
+    type: 'PARTICIPANT_JOINED',
+    title: `New partner joined: ${result.pool.title}`,
+    message: `${req.user.name || 'A customer'} joined your split (${result.pool.currentParticipants}/${result.pool.maxParticipants} participants).`,
+    ctaLabel: 'View Split',
+    ctaPath: poolPath,
+    details: [
+      { label: 'Retailer', value: result.pool.retailer },
+      { label: 'Participants', value: `${result.pool.currentParticipants}/${result.pool.maxParticipants}` },
+    ],
+    data: { poolId: String(result.pool._id), shareCode: result.pool.shareCode || '' },
+  });
+
+  if (result.becameFull) {
+    emitToPool(String(result.pool._id), SOCKET_EVENTS.POOL_FULL, {
+      poolId: String(result.pool._id),
+      currentParticipants: result.pool.currentParticipants,
+      maxParticipants: result.pool.maxParticipants,
+    });
+    const activeIds = (result.allParticipants || [])
+      .filter((p) => p.status !== PARTICIPANT_STATUSES.CANCELLED)
+      .map((p) => p.userId);
+    await notifyUsers({
+      userIds: activeIds,
+      type: 'POOL_FULL',
+      title: `Split full: ${result.pool.title}`,
+      message: `All ${result.pool.maxParticipants} slots are filled for ${result.pool.title}. The pool creator can now lock the split to begin payments.`,
+      ctaLabel: 'Open Split',
+      ctaPath: poolPath,
+      details: [
+        { label: 'Retailer', value: result.pool.retailer },
+        { label: 'Slots Filled', value: `${result.pool.currentParticipants}/${result.pool.maxParticipants}` },
+      ],
+      data: { poolId: String(result.pool._id), shareCode: result.pool.shareCode || '' },
+    });
+  }
+
   res.status(201).json({
     success: true,
-    data: result,
+    data: {
+      pool: result.pool,
+      participant: result.participant,
+      pricing: result.pricing,
+    },
   });
 });
 
@@ -838,7 +884,7 @@ export const lockPool = asyncHandler(async (req, res) => {
       afterState: { status: pool.status, poolPayablePaise: pricing.poolPayablePaise },
     });
 
-    return { pool, pricing };
+    return { pool, pricing, participants };
   });
 
   emitToPool(String(result.pool._id), SOCKET_EVENTS.POOL_LOCKED, {
@@ -847,9 +893,44 @@ export const lockPool = asyncHandler(async (req, res) => {
     paymentDeadlineAt: result.pool.paymentDeadlineAt,
   });
 
+  const activeParticipants = (result.participants || []).filter(
+    (p) => !['CANCELLED', 'REFUNDED', 'EXPIRED'].includes(p.status)
+  );
+  const participantByUser = new Map(activeParticipants.map((p) => [String(p.userId), p]));
+  const deadlineLabel = result.pool.paymentDeadlineAt
+    ? new Date(result.pool.paymentDeadlineAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+    : '';
+  await notifyUsers({
+    userIds: activeParticipants.map((p) => p.userId),
+    type: 'POOL_LOCKED',
+    title: `Payment open: ${result.pool.title}`,
+    message: `Your split is locked and ready for payment. Complete your contribution before the deadline to confirm the deal.`,
+    ctaLabel: 'Pay My Share',
+    ctaPath: buildPoolPath(result.pool),
+    data: { poolId: String(result.pool._id), shareCode: result.pool.shareCode || '' },
+    getPersonalization: (user) => {
+      const p = participantByUser.get(String(user._id));
+      const payablePaise = p?.pricingSnapshot?.payablePaise;
+      return {
+        message: Number.isSafeInteger(payablePaise)
+          ? `Your split ${result.pool.title} is locked. Please pay your share of ${formatINR(payablePaise)}${
+              deadlineLabel ? ` before ${deadlineLabel}` : ''
+            } to confirm the deal.`
+          : `Your split ${result.pool.title} is locked and ready for payment.`,
+        details: [
+          { label: 'Retailer', value: result.pool.retailer },
+          ...(Number.isSafeInteger(payablePaise)
+            ? [{ label: 'Amount Due', value: formatINR(payablePaise) }]
+            : []),
+          ...(deadlineLabel ? [{ label: 'Payment Deadline (IST)', value: deadlineLabel }] : []),
+        ],
+      };
+    },
+  });
+
   res.status(200).json({
     success: true,
-    data: result,
+    data: { pool: result.pool, pricing: result.pricing },
   });
 });
 
@@ -887,6 +968,27 @@ export const cancelPool = asyncHandler(async (req, res) => {
     actorId: req.user._id,
     fromStatus: prevStatus,
     toStatus: POOL_STATUSES.CANCELLED,
+  });
+
+  emitToPool(String(pool._id), SOCKET_EVENTS.POOL_CANCELLED, {
+    poolId: String(pool._id),
+    status: POOL_STATUSES.CANCELLED,
+  });
+
+  const cancelledParticipants = await PoolParticipant.find({ poolId: pool._id });
+  await notifyUsers({
+    userIds: (cancelledParticipants || []).map((p) => p.userId),
+    excludeUserIds: [req.user._id],
+    type: 'POOL_CANCELLED',
+    title: `Split cancelled: ${pool.title}`,
+    message: `The split "${pool.title}" at ${pool.retailer} was cancelled.`,
+    ctaLabel: 'Browse Live Feed',
+    ctaPath: '/feed',
+    details: [
+      { label: 'Retailer', value: pool.retailer },
+      { label: 'Status', value: 'CANCELLED' },
+    ],
+    data: { poolId: String(pool._id), shareCode: pool.shareCode || '' },
   });
 
   res.status(200).json({

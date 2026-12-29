@@ -8,7 +8,9 @@ import { logger } from '../config/logger.js';
 export const SOCKET_EVENTS = Object.freeze({
   PARTICIPANT_JOINED: 'pool:participant_joined',
   CAPACITY_UPDATED: 'pool:capacity_updated',
+  POOL_FULL: 'pool:full',
   POOL_LOCKED: 'pool:locked',
+  POOL_CANCELLED: 'pool:cancelled',
   PAYMENT_COMPLETED: 'payment:completed',
   PAYMENT_FAILED: 'payment:failed',
   POOL_CONFIRMED: 'pool:confirmed',

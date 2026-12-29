@@ -14,9 +14,8 @@ process.env.RAZORPAY_KEY_SECRET = TEST_KEY_SECRET;
 process.env.RAZORPAY_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
 
 const { createApp } = await import('../app.js');
-const { User, Pool, PoolParticipant, PoolEvent, Payment, Refund, AuditLog } = await import(
-  '../models/index.js'
-);
+const { User, Pool, PoolParticipant, PoolEvent, Payment, Refund, AuditLog, Notification } =
+  await import('../models/index.js');
 const { signAccessToken } = await import('../utils/tokens.js');
 
 const app = createApp();
@@ -63,6 +62,11 @@ beforeAll(() => {
   jest.spyOn(User, 'findById').mockImplementation((id) =>
     queryable(users.find((u) => String(u._id) === String(id)) || null)
   );
+  jest.spyOn(User, 'find').mockImplementation((filter = {}) => {
+    const ids = filter._id?.$in?.map(String);
+    return queryable(users.filter((u) => !ids || ids.includes(String(u._id))));
+  });
+  jest.spyOn(Notification, 'create').mockImplementation(async (data) => data);
   jest.spyOn(Pool, 'findById').mockImplementation((id) =>
     queryable(pools.find((p) => String(p._id) === String(id)) || null)
   );

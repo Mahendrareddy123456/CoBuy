@@ -26,6 +26,7 @@ import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { runInTransaction, withSession } from '../../utils/transaction.js';
 import { recordAuditLog } from '../../services/audit.service.js';
+import { notifyUsers } from '../../services/notification.service.js';
 import { emitToPool, SOCKET_EVENTS } from '../../sockets/index.js';
 import {
   cancelOrderItemSchema,
@@ -204,6 +205,21 @@ export const createOrderFromPool = asyncHandler(async (req, res) => {
     poolId: String(pool._id),
     orderNumber,
     status: order.status,
+  });
+
+  await notifyUsers({
+    userIds: confirmedParticipants.map((p) => p.userId),
+    type: 'ORDER_PLACED',
+    title: `Order created: ${orderNumber}`,
+    message: `Your confirmed split "${pool.title}" has moved to fulfillment under order ${orderNumber}.`,
+    ctaLabel: 'Track Order',
+    ctaPath: '/orders',
+    details: [
+      { label: 'Order Number', value: orderNumber },
+      { label: 'Retailer', value: pool.retailer },
+      { label: 'Status', value: order.status },
+    ],
+    data: { orderId: String(order._id), orderNumber, poolId: String(pool._id) },
   });
 
   res.status(201).json({

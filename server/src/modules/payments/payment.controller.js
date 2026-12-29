@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import {
+  formatINR,
   PARTICIPANT_STATUSES,
   PAYMENT_STATUSES,
   POOL_STATUSES,
@@ -17,6 +18,7 @@ import { env } from '../../config/env.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { recordAuditLog } from '../../services/audit.service.js';
+import { buildPoolPath, notifyUsers } from '../../services/notification.service.js';
 import {
   getRazorpayClient,
   verifyPaymentSignature,
@@ -81,6 +83,40 @@ async function tryConfirmPoolIfAllPaid(poolId, actorId = null) {
     poolId: String(pool._id),
     status: POOL_STATUSES.CONFIRMED,
     confirmedAt: now,
+  });
+
+  const participantByUser = new Map(payable.map((p) => [String(p.userId), p]));
+  await notifyUsers({
+    userIds: payable.map((p) => p.userId),
+    type: 'POOL_CONFIRMED',
+    title: `Split confirmed: ${pool.title}`,
+    message: `All participants have paid for ${pool.title} (${pool.retailer}). Your split is confirmed and ready for fulfillment.`,
+    ctaLabel: 'View Confirmed Split',
+    ctaPath: buildPoolPath(pool),
+    data: { poolId: String(pool._id), shareCode: pool.shareCode || '' },
+    getPersonalization: (user) => {
+      const p = participantByUser.get(String(user._id));
+      const payablePaise = p?.pricingSnapshot?.payablePaise;
+      const savingsPaise = p?.pricingSnapshot?.savingsPaise;
+      const details = [
+        { label: 'Retailer', value: pool.retailer },
+        ...(pool.shareCode ? [{ label: 'Share Code', value: pool.shareCode }] : []),
+        ...(Number.isSafeInteger(payablePaise)
+          ? [{ label: 'Your Paid Share', value: formatINR(payablePaise) }]
+          : []),
+        ...(Number.isSafeInteger(savingsPaise) && savingsPaise > 0
+          ? [{ label: 'Estimated Savings', value: formatINR(savingsPaise) }]
+          : []),
+      ];
+      return {
+        message: Number.isSafeInteger(payablePaise)
+          ? `All participants have paid for ${pool.title} (${pool.retailer}). Your share of ${formatINR(
+              payablePaise
+            )} is confirmed and ready for fulfillment.`
+          : `All participants have paid for ${pool.title} (${pool.retailer}). Your split is confirmed and ready for fulfillment.`,
+        details,
+      };
+    },
   });
 
   return pool;
