@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { USER_ROLES } from '@cobuy/shared';
 import { env } from '../../config/env.js';
+import { logger } from '../../config/logger.js';
 import { AuditLog, RefreshToken, User } from '../../models/index.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
@@ -107,7 +108,12 @@ export const signup = asyncHandler(async (req, res) => {
     email: user.email,
     name: user.name,
     token: verificationToken,
-  }).catch(() => {});
+  }).catch((err) => {
+    logger.error('Failed to send signup verification email', {
+      userId: String(user._id),
+      message: err.message,
+    });
+  });
 
   await recordAuditLog({
     req,
@@ -543,17 +549,33 @@ export const resendVerification = asyncHandler(async (req, res) => {
   req.user.emailVerificationExpiresAt = new Date(Date.now() + 24 * 3_600_000);
   await req.user.save();
 
-  const mailResult = await sendVerificationEmail({
-    email: req.user.email,
-    name: req.user.name,
-    token: verificationToken,
-  });
+  let mailResult = { delivered: false };
+  try {
+    mailResult = await sendVerificationEmail({
+      email: req.user.email,
+      name: req.user.name,
+      token: verificationToken,
+    });
+  } catch (err) {
+    logger.error('Failed to resend verification email', {
+      userId: String(req.user._id),
+      message: err.message,
+    });
+    return res.status(502).json({
+      success: false,
+      error: {
+        code: 'EMAIL_DELIVERY_FAILED',
+        message: 'Could not send verification email right now. Check server email provider logs.',
+      },
+    });
+  }
 
   res.status(200).json({
     success: true,
+    delivered: mailResult.delivered,
     message: mailResult.delivered
       ? 'Verification email sent.'
-      : 'Verification link generated. Configure SMTP in server/.env to deliver emails.',
+      : 'Verification link generated. Configure BREVO_API_KEY, RESEND_API_KEY, or SMTP to deliver emails.',
   });
 });
 
@@ -572,7 +594,12 @@ export const forgotPassword = asyncHandler(async (req, res) => {
       email: user.email,
       name: user.name,
       token: resetToken,
-    }).catch(() => {});
+    }).catch((err) => {
+      logger.error('Failed to send password reset email', {
+        userId: String(user._id),
+        message: err.message,
+      });
+    });
 
     await recordAuditLog({
       req,

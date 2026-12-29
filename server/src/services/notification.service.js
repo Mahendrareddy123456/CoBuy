@@ -71,7 +71,7 @@ export async function dispatchNotification({
   }
 
   let emailDelivered = false;
-  if (email && env.integrations.smtpConfigured) {
+  if (email && env.integrations.emailConfigured) {
     try {
       const result = await sendSplitNotificationEmail({
         email,

@@ -13,6 +13,9 @@ function getTransporter() {
       host: env.SMTP_HOST,
       port: env.SMTP_PORT,
       secure: env.SMTP_PORT === 465,
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
       auth: {
         user: env.SMTP_USER,
         pass: env.SMTP_PASS,
@@ -20,6 +23,68 @@ function getTransporter() {
     });
   }
   return transporter;
+}
+
+export function parseSenderAddress(rawFrom) {
+  const value = String(rawFrom || env.EMAIL_FROM || env.SMTP_FROM || '').trim();
+  const match = value.match(/^"?([^"<]+?)"?\s*<([^>]+)>$/);
+  if (match) {
+    return { name: match[1].trim() || env.APP_NAME, email: match[2].trim() };
+  }
+  return { name: env.APP_NAME, email: value };
+}
+
+async function sendViaBrevo({ to, subject, html, text }) {
+  const sender = parseSenderAddress(env.EMAIL_FROM || env.SMTP_FROM);
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'api-key': env.BREVO_API_KEY,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({
+      sender,
+      to: [{ email: to }],
+      subject,
+      htmlContent: html,
+      textContent: text,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Brevo API error (${res.status}): ${errText.slice(0, 300)}`);
+  }
+  const data = await res.json().catch(() => ({}));
+  return { delivered: true, provider: 'brevo', messageId: data.messageId || '' };
+}
+
+async function sendViaResend({ to, subject, html, text }) {
+  const from = (env.EMAIL_FROM || env.SMTP_FROM || '').trim();
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${env.RESEND_API_KEY}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      from,
+      to: [to],
+      subject,
+      html,
+      text,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Resend API error (${res.status}): ${errText.slice(0, 300)}`);
+  }
+  const data = await res.json().catch(() => ({}));
+  return { delivered: true, provider: 'resend', messageId: data.id || '' };
 }
 
 export function escapeHtml(value) {
@@ -32,20 +97,28 @@ export function escapeHtml(value) {
 }
 
 export async function sendEmail({ to, subject, html, text }) {
+  // Prefer HTTPS email APIs (port 443) so delivery works on hosts that block SMTP ports (e.g. Render free tier).
+  if (env.BREVO_API_KEY) {
+    return sendViaBrevo({ to, subject, html, text });
+  }
+  if (env.RESEND_API_KEY) {
+    return sendViaResend({ to, subject, html, text });
+  }
+
   const client = getTransporter();
   if (!client) {
-    logger.info('Email skipped (SMTP not configured)', { to, subject });
-    return { delivered: false, reason: 'SMTP_NOT_CONFIGURED' };
+    logger.info('Email skipped (no email provider configured)', { to, subject });
+    return { delivered: false, reason: 'EMAIL_NOT_CONFIGURED' };
   }
 
   const info = await client.sendMail({
-    from: env.SMTP_FROM,
+    from: env.EMAIL_FROM || env.SMTP_FROM,
     to,
     subject,
     html,
     text,
   });
-  return { delivered: true, messageId: info.messageId };
+  return { delivered: true, provider: 'smtp', messageId: info.messageId };
 }
 
 export async function sendSplitNotificationEmail({

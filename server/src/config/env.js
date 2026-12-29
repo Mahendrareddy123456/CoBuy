@@ -37,6 +37,10 @@ const envSchema = z.object({
 
   GOOGLE_CLIENT_ID: z.string().optional().default(''),
 
+  BREVO_API_KEY: z.string().optional().default(''),
+  RESEND_API_KEY: z.string().optional().default(''),
+  EMAIL_FROM: z.string().optional().default(''),
+
   SMTP_HOST: z.string().optional().default(''),
   SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
   SMTP_USER: z.string().optional().default(''),
@@ -74,7 +78,21 @@ export const env = Object.freeze({
         parsed.data.CLOUDINARY_API_SECRET
     ),
     googleOAuthConfigured: Boolean(parsed.data.GOOGLE_CLIENT_ID),
+    brevoConfigured: Boolean(parsed.data.BREVO_API_KEY),
+    resendConfigured: Boolean(parsed.data.RESEND_API_KEY),
     smtpConfigured: Boolean(parsed.data.SMTP_HOST && parsed.data.SMTP_USER && parsed.data.SMTP_PASS),
+    emailConfigured: Boolean(
+      parsed.data.BREVO_API_KEY ||
+        parsed.data.RESEND_API_KEY ||
+        (parsed.data.SMTP_HOST && parsed.data.SMTP_USER && parsed.data.SMTP_PASS)
+    ),
+    emailProvider: parsed.data.BREVO_API_KEY
+      ? 'brevo'
+      : parsed.data.RESEND_API_KEY
+        ? 'resend'
+        : parsed.data.SMTP_HOST && parsed.data.SMTP_USER && parsed.data.SMTP_PASS
+          ? 'smtp'
+          : 'none',
   },
 });
 
