@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Lock, AlertCircle, Shield } from 'lucide-react';
 import { useAppDispatch, useAppSelector } from '../app/hooks.js';
 import { clearAuthError, loginUser } from '../features/auth/authSlice.js';
+import { GoogleSignInButton } from '../components/auth/GoogleSignInButton.jsx';
 
 export function LoginPage() {
   const dispatch = useAppDispatch();
@@ -97,6 +98,8 @@ export function LoginPage() {
             {submitting ? 'Signing in…' : 'Sign In'}
           </button>
         </form>
+
+        <GoogleSignInButton text="signin_with" />
 
         <div className="mt-6 space-y-2 border-t border-slate-100 pt-5 text-center text-sm text-slate-600">
           <p>

@@ -8,6 +8,7 @@ import {
   changePassword,
   forgotPassword,
   getMe,
+  googleLogin,
   listAuditLogs,
   login,
   logout,
@@ -24,6 +25,7 @@ const router = Router();
 // Public auth endpoints (strictly rate limited)
 router.post('/signup', authRateLimiter, signup);
 router.post('/login', authRateLimiter, login);
+router.post('/google', authRateLimiter, googleLogin);
 router.post('/admin/login', authRateLimiter, adminLogin);
 router.post('/refresh', authRateLimiter, refreshSession);
 router.post('/logout', logout);

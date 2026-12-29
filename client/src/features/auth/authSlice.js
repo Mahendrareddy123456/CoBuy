@@ -49,6 +49,18 @@ export const loginAdmin = createAsyncThunk(
   }
 );
 
+export const loginWithGoogle = createAsyncThunk(
+  'auth/loginWithGoogle',
+  async (credential, { rejectWithValue }) => {
+    try {
+      const response = await apiClient.post('/auth/google', { credential });
+      return response.data.data.user;
+    } catch (err) {
+      return rejectWithValue(err);
+    }
+  }
+);
+
 export const logoutUser = createAsyncThunk('auth/logoutUser', async () => {
   await apiClient.post('/auth/logout').catch(() => {});
   return null;
@@ -148,6 +160,20 @@ const authSlice = createSlice({
       .addCase(loginAdmin.rejected, (state, action) => {
         state.submitting = false;
         state.error = action.payload?.message || 'Admin sign-in failed';
+      })
+      .addCase(loginWithGoogle.pending, (state) => {
+        state.submitting = true;
+        state.error = null;
+      })
+      .addCase(loginWithGoogle.fulfilled, (state, action) => {
+        state.submitting = false;
+        state.user = action.payload;
+        state.status = 'authenticated';
+        state.hydrated = true;
+      })
+      .addCase(loginWithGoogle.rejected, (state, action) => {
+        state.submitting = false;
+        state.error = action.payload?.message || 'Google sign-in failed';
       })
       .addCase(logoutUser.fulfilled, (state) => {
         state.user = null;

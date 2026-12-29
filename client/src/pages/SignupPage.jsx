@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { UserPlus, AlertCircle } from 'lucide-react';
 import { useAppDispatch, useAppSelector } from '../app/hooks.js';
 import { clearAuthError, signupCustomer } from '../features/auth/authSlice.js';
+import { GoogleSignInButton } from '../components/auth/GoogleSignInButton.jsx';
 import { POPULAR_LOCATIONS } from '../config/categories.js';
 
 export function SignupPage() {
@@ -150,6 +151,8 @@ export function SignupPage() {
             {submitting ? 'Creating account…' : 'Create Customer Account'}
           </button>
         </form>
+
+        <GoogleSignInButton text="signup_with" />
 
         <p className="mt-6 border-t border-slate-100 pt-5 text-center text-sm text-slate-600">
           Already have an account?{' '}

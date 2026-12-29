@@ -19,6 +19,7 @@ export function getHealth(_req, res) {
       redis,
       razorpay: { configured: env.integrations.razorpayConfigured },
       cloudinary: { configured: env.integrations.cloudinaryConfigured },
+      googleOAuth: { configured: env.integrations.googleOAuthConfigured },
       smtp: { configured: env.integrations.smtpConfigured },
     },
   });

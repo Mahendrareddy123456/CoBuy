@@ -13,7 +13,19 @@ const userSchema = new mongoose.Schema(
       index: true,
     },
     phone: { type: String, trim: true, sparse: true, index: true },
-    passwordHash: { type: String, required: true, select: false },
+    authProvider: {
+      type: String,
+      enum: ['LOCAL', 'GOOGLE'],
+      default: 'LOCAL',
+    },
+    googleId: { type: String, sparse: true, unique: true, default: undefined },
+    passwordHash: {
+      type: String,
+      required: function requirePasswordForLocal() {
+        return this.authProvider !== 'GOOGLE';
+      },
+      select: false,
+    },
     role: {
       type: String,
       enum: Object.values(USER_ROLES),

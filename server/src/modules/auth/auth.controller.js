@@ -25,6 +25,10 @@ import {
   sendVerificationEmail,
 } from '../../services/email.service.js';
 import {
+  isGoogleOAuthConfigured,
+  verifyGoogleIdToken,
+} from '../../services/googleAuth.service.js';
+import {
   changePasswordSchema,
   forgotPasswordSchema,
   loginSchema,
@@ -194,6 +198,116 @@ export const adminLogin = asyncHandler((req, res) =>
     actionLabel: 'AUTH_ADMIN_LOGIN',
   })
 );
+
+/**
+ * Customer sign-in / sign-up via Google Identity Services ID Token.
+ * Verifies cryptographic signature, audience, and email_verified server-side.
+ * - New users strictly receive CUSTOMER role.
+ * - Refuses to auto-link into ADMIN / SUPER_ADMIN accounts (defense-in-depth).
+ */
+export const googleLogin = asyncHandler(async (req, res) => {
+  if (!isGoogleOAuthConfigured()) {
+    return res.status(503).json({
+      success: false,
+      error: {
+        code: 'GOOGLE_AUTH_NOT_CONFIGURED',
+        message: 'Google OAuth is not configured on this server yet.',
+      },
+    });
+  }
+
+  const credential = typeof req.body?.credential === 'string' ? req.body.credential.trim() : '';
+  if (!credential || credential.length < 20) {
+    throw ApiError.badRequest('Google ID token credential is required', null, 'MISSING_GOOGLE_TOKEN');
+  }
+
+  let profile;
+  try {
+    profile = await verifyGoogleIdToken(credential);
+  } catch {
+    await recordAuditLog({
+      req,
+      action: 'AUTH_GOOGLE_LOGIN_FAILED',
+      entityType: 'User',
+      metadata: { reason: 'INVALID_ID_TOKEN' },
+    });
+    throw ApiError.unauthorized('Invalid or expired Google credential', 'INVALID_GOOGLE_TOKEN');
+  }
+
+  if (!profile.email || !profile.emailVerified) {
+    throw ApiError.unauthorized(
+      'Google account email must be verified to sign in',
+      'GOOGLE_EMAIL_UNVERIFIED'
+    );
+  }
+
+  let user = await User.findOne({ email: profile.email });
+  let isNewUser = false;
+
+  if (!user) {
+    user = await User.create({
+      name: profile.name.slice(0, 100),
+      email: profile.email,
+      authProvider: 'GOOGLE',
+      googleId: profile.googleId,
+      role: USER_ROLES.CUSTOMER, // Public Google sign-in strictly creates CUSTOMER
+      permissions: [],
+      isEmailVerified: true,
+      avatarUrl: profile.avatarUrl || '',
+      isActive: true,
+      lastLoginAt: new Date(),
+    });
+    isNewUser = true;
+  } else {
+    if (!user.isActive) {
+      throw ApiError.unauthorized('Account is unavailable or deactivated', 'ACCOUNT_UNAVAILABLE');
+    }
+    if (
+      [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(user.role) &&
+      user.googleId !== profile.googleId
+    ) {
+      await recordAuditLog({
+        req,
+        actorId: user._id,
+        actorRole: user.role,
+        action: 'AUTH_GOOGLE_ADMIN_AUTO_LINK_BLOCKED',
+        entityType: 'User',
+        entityId: user._id,
+      });
+      throw ApiError.forbidden(
+        'Administrator accounts must sign in with password via the Admin portal',
+        'ADMIN_GOOGLE_LINK_BLOCKED'
+      );
+    }
+    if (!user.googleId) {
+      user.googleId = profile.googleId;
+    }
+    if (!user.isEmailVerified) {
+      user.isEmailVerified = true;
+    }
+    if (!user.avatarUrl && profile.avatarUrl) {
+      user.avatarUrl = profile.avatarUrl;
+    }
+    user.lastLoginAt = new Date();
+    await user.save();
+  }
+
+  await issueSessionTokens({ req, res, user });
+
+  await recordAuditLog({
+    req,
+    actorId: user._id,
+    actorRole: user.role,
+    action: isNewUser ? 'AUTH_GOOGLE_SIGNUP' : 'AUTH_GOOGLE_LOGIN_SUCCESS',
+    entityType: 'User',
+    entityId: user._id,
+  });
+
+  res.status(isNewUser ? 201 : 200).json({
+    success: true,
+    data: { user: serializeUser(user) },
+  });
+});
 
 /**
  * Rotates refresh token stored as SHA-256 hash.

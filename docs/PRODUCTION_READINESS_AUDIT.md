@@ -161,12 +161,12 @@ Because no `server/.env`, `client/.env`, MongoDB Atlas URI, Razorpay test keys, 
 ### Live Deployment & E2E Verification Status (Honest — No Fabricated Results)
 | Step | Status | Reason / Required Action |
 |---|---|---|
-| Deployed Frontend URL (Vercel) | **NOT DEPLOYED** | No Git remote or Vercel access in this workspace |
-| Deployed Backend URL (Render) | **NOT DEPLOYED** | No Git remote or Render access in this workspace |
+| Deployed Frontend URL (Vercel) | **VERIFIED LIVE** | `https://cobuy-five.vercel.app` (`200`, `nosniff`, `DENY`, SPA routes `200`) |
+| Deployed Backend URL (Render) | **VERIFIED LIVE** | `https://cobuy-api.onrender.com` (`200`, `phase: 11`, `production`, `mongodb: connected`) |
 | MongoDB Atlas Replica-Set & Transaction Verification | **VERIFIED LIVE** | Connected to `atlas-9ul922-shard-0`; commit + rollback (`ROLLBACK_VERIFIED: true`), `READY_HTTP: 200`, `categories: eyewear,fashion,movies` seeded |
-| Cross-Origin Auth & Cookie Verification (Vercel ↔ Render) | **NOT EXECUTED** | Requires deployed staging URLs |
-| Razorpay Test-Mode Checkout, Webhook, Replay & Refund | **NOT EXECUTED** | No `rzp_test_*` keys or public HTTPS webhook URL |
-| Full 12-Step E2E Customer Journey | **NOT EXECUTED** | Requires Steps 2–6 live in staging |
+| Cross-Origin Auth & Cookie Verification (Vercel ↔ Render) | **VERIFIED LIVE** | `OPTIONS` preflight `204` (`ACAO: https://cobuy-five.vercel.app`, `ACAC: true`); blocked evil origin `403`; live Chrome `GET /api/v1/auth/me` returned `200` with persisted HTTP-only cookie session! |
+| Razorpay Test-Mode Checkout, Webhook, Replay & Refund | **PARTIAL / OPEN** | Forged webhook signature verified returning `400` live; live `rzp_test_*` Checkout capture + real webhook delivery + refund NOT yet configured |
+| Full 12-Step E2E Customer Journey | **OPEN** | Requires Razorpay test-mode keys + webhook registered against `https://cobuy-api.onrender.com/api/v1/payments/webhook` |
 
 ### Exact Manual Actions Required to Execute Staging Deployment
 1. **Initialize Git & push to GitHub** (do NOT commit `.env` files):

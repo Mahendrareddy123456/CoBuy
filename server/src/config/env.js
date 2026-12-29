@@ -35,6 +35,8 @@ const envSchema = z.object({
   CLOUDINARY_API_KEY: z.string().optional().default(''),
   CLOUDINARY_API_SECRET: z.string().optional().default(''),
 
+  GOOGLE_CLIENT_ID: z.string().optional().default(''),
+
   SMTP_HOST: z.string().optional().default(''),
   SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
   SMTP_USER: z.string().optional().default(''),
@@ -71,6 +73,7 @@ export const env = Object.freeze({
         parsed.data.CLOUDINARY_API_KEY &&
         parsed.data.CLOUDINARY_API_SECRET
     ),
+    googleOAuthConfigured: Boolean(parsed.data.GOOGLE_CLIENT_ID),
     smtpConfigured: Boolean(parsed.data.SMTP_HOST && parsed.data.SMTP_USER && parsed.data.SMTP_PASS),
   },
 });
