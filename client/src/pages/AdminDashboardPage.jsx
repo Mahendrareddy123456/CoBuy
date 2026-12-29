@@ -92,6 +92,7 @@ export function AdminDashboardPage() {
             'Users & RBAC': '/admin/users',
             'Categories & Products': '/admin/catalog',
             'Offer Verification': '/admin/offers',
+            'Pool Moderation': '/admin/splits',
             'Master Orders & Fulfillment': '/admin/orders',
             'Payments & Refunds': '/admin/refunds',
             Complaints: '/admin/complaints',
@@ -183,9 +184,8 @@ export function AdminDashboardPage() {
         <div className="flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 p-5 text-sm text-emerald-800">
           <CheckCircle2 className="h-5 w-5 shrink-0" aria-hidden="true" />
           <span>
-            Signed in as <strong>{user.role}</strong>. Full admin analytics, offer verification,
-            fulfillment, and refund modules land in Phase 9. Audit logs are restricted to{' '}
-            <strong>SUPER_ADMIN</strong>.
+            Signed in as <strong>{user.role}</strong>. Use <strong>Pool Moderation</strong> to view
+            and remove splits. Audit logs are restricted to <strong>SUPER_ADMIN</strong>.
           </span>
         </div>
       )}

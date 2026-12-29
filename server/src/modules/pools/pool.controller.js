@@ -258,7 +258,10 @@ export const listMyPools = asyncHandler(async (req, res) => {
     .lean();
   const poolIds = participations.map((p) => p.poolId);
   const pools = await Pool.find({
-    $or: [{ _id: { $in: poolIds } }, { creatorId: req.user._id }],
+    $and: [
+      { $or: [{ _id: { $in: poolIds } }, { creatorId: req.user._id }] },
+      { status: { $ne: POOL_STATUSES.COMPLETED } },
+    ],
   })
     .sort({ createdAt: -1 })
     .lean();
@@ -794,10 +797,9 @@ export const lockPool = asyncHandler(async (req, res) => {
       throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
     }
 
-    const isAdmin = [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(req.user.role);
     const isCreator = String(pool.creatorId) === String(req.user._id);
-    if (!isCreator && !isAdmin) {
-      throw ApiError.forbidden('Only the pool creator or an admin can lock this pool');
+    if (!isCreator) {
+      throw ApiError.forbidden('Only the pool creator can lock this pool');
     }
 
     assertValidTransition(pool.status, POOL_STATUSES.LOCKED);

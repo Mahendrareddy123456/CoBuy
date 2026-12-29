@@ -13,6 +13,7 @@ const {
   Pool,
   PoolParticipant,
   PoolEvent,
+  InventoryReservation,
   Product,
   Order,
   OrderItem,
@@ -73,6 +74,20 @@ beforeAll(() => {
   jest.spyOn(Pool, 'findById').mockImplementation((id) =>
     queryable(pools.find((p) => String(p._id) === String(id)) || null)
   );
+  jest.spyOn(Pool, 'deleteOne').mockImplementation(async (filter) => {
+    const idx = pools.findIndex((p) => String(p._id) === String(filter._id));
+    if (idx !== -1) pools.splice(idx, 1);
+    return { deletedCount: idx !== -1 ? 1 : 0 };
+  });
+  jest.spyOn(PoolParticipant, 'deleteMany').mockImplementation(async (filter) => {
+    participants = participants.filter((p) => String(p.poolId) !== String(filter.poolId));
+    return { deletedCount: 1 };
+  });
+  jest.spyOn(PoolEvent, 'deleteMany').mockImplementation(async (filter) => {
+    events = events.filter((e) => String(e.poolId) !== String(filter.poolId));
+    return { deletedCount: 1 };
+  });
+  jest.spyOn(InventoryReservation, 'deleteMany').mockImplementation(async () => ({ deletedCount: 0 }));
   jest.spyOn(PoolParticipant, 'find').mockImplementation((filter) =>
     queryable(participants.filter((p) => String(p.poolId) === String(filter.poolId)))
   );
@@ -208,5 +223,8 @@ describe('Phase 8 Centralized Fulfillment & Movie Ticket Issuance', () => {
     expect(okRes.body.data.fulfillment.status).toBe('TICKET_ISSUED');
     expect(orders[0].status).toBe('FULFILLED');
     expect(moviePool.status).toBe('COMPLETED');
+    // Completed split is automatically removed from active pools while order remains preserved
+    expect(pools).toHaveLength(0);
+    expect(orders).toHaveLength(1);
   });
 });

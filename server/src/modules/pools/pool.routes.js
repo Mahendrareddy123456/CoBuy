@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { requireAuth } from '../../middleware/auth.js';
+import { USER_ROLES } from '@cobuy/shared';
+import { requireAuth, requireRoles } from '../../middleware/auth.js';
 import {
   cancelPool,
   createPool,
@@ -18,11 +19,11 @@ router.get('/', listPools);
 router.get('/my', requireAuth, listMyPools);
 router.get('/:idOrCode', getPoolDetail);
 
-// Authenticated pooling actions
-router.post('/', requireAuth, createPool);
-router.post('/requirement', requireAuth, createRequirementPool);
-router.post('/:id/join', requireAuth, joinPool);
-router.post('/:id/lock', requireAuth, lockPool);
+// Customer-only pooling actions (Admins can only view and remove splits)
+router.post('/', requireAuth, requireRoles(USER_ROLES.CUSTOMER), createPool);
+router.post('/requirement', requireAuth, requireRoles(USER_ROLES.CUSTOMER), createRequirementPool);
+router.post('/:id/join', requireAuth, requireRoles(USER_ROLES.CUSTOMER), joinPool);
+router.post('/:id/lock', requireAuth, requireRoles(USER_ROLES.CUSTOMER), lockPool);
 router.post('/:id/cancel', requireAuth, cancelPool);
 
 export default router;

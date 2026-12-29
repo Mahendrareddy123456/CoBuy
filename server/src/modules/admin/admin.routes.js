@@ -3,7 +3,9 @@ import { USER_ROLES } from '@cobuy/shared';
 import { requireAuth, requireRoles } from '../../middleware/auth.js';
 import {
   createComplaint,
+  deleteAdminPool,
   getAdminOverview,
+  listAdminPools,
   listAdminRefunds,
   listComplaints,
   listUsers,
@@ -23,6 +25,18 @@ router.get(
   requireAuth,
   requireRoles(USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN),
   getAdminOverview
+);
+router.get(
+  '/pools',
+  requireAuth,
+  requireRoles(USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN),
+  listAdminPools
+);
+router.delete(
+  '/pools/:id',
+  requireAuth,
+  requireRoles(USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN),
+  deleteAdminPool
 );
 router.get(
   '/users',

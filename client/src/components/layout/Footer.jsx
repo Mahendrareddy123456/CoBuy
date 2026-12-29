@@ -73,8 +73,8 @@ export function Footer() {
         </div>
 
         <div className="mt-8 flex flex-col items-start justify-between gap-2 border-t border-slate-200 pt-6 text-xs text-slate-500 sm:flex-row sm:items-center">
-          <p>© {new Date().getFullYear()} {BRAND.name}. Phase 1 Foundation & Architecture.</p>
-          <p>UI inspired by {BRAND.reference}</p>
+          <p>© {new Date().getFullYear()} {BRAND.name}. All rights reserved.</p>
+          <p>Multi-category collaborative shopping platform.</p>
         </div>
       </div>
     </footer>

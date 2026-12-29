@@ -27,6 +27,7 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { runInTransaction, withSession } from '../../utils/transaction.js';
 import { recordAuditLog } from '../../services/audit.service.js';
 import { notifyUsers } from '../../services/notification.service.js';
+import { removePoolCascade } from '../../services/poolCleanup.service.js';
 import { emitToPool, SOCKET_EVENTS } from '../../sockets/index.js';
 import {
   cancelOrderItemSchema,
@@ -52,7 +53,7 @@ function fulfillmentModeForCategory(categorySlug) {
   return FULFILLMENT_MODES.SHIPPING;
 }
 
-async function tryCompleteMasterOrder(orderId) {
+async function tryCompleteMasterOrder(orderId, { req = null } = {}) {
   const order = await Order.findById(orderId);
   if (!order) return;
   const items = await OrderItem.find({ orderId: order._id });
@@ -70,6 +71,18 @@ async function tryCompleteMasterOrder(orderId) {
     if (pool && pool.status === POOL_STATUSES.IN_FULFILLMENT) {
       pool.status = POOL_STATUSES.COMPLETED;
       await pool.save();
+      // Completed splits are automatically removed from active pools while preserving Order/Payment history.
+      await removePoolCascade({
+        pool,
+        req,
+        actorId: req?.user?._id || null,
+        actorRole: req?.user?.role || 'SYSTEM',
+        action: 'COMPLETED_POOL_AUTO_REMOVED',
+        metadata: {
+          orderId: String(order._id),
+          orderNumber: order.orderNumber,
+        },
+      });
     }
   } else if (someDone && order.status !== ORDER_STATUSES.PARTIALLY_FULFILLED) {
     order.status = ORDER_STATUSES.PARTIALLY_FULFILLED;
@@ -354,7 +367,7 @@ export const updateShippingFulfillment = asyncHandler(async (req, res) => {
     });
   }
 
-  await tryCompleteMasterOrder(fulfillment.orderId);
+  await tryCompleteMasterOrder(fulfillment.orderId, { req });
 
   res.status(200).json({
     success: true,
@@ -411,7 +424,7 @@ export const updateTicketFulfillment = asyncHandler(async (req, res) => {
     }
   }
 
-  await tryCompleteMasterOrder(fulfillment.orderId);
+  await tryCompleteMasterOrder(fulfillment.orderId, { req });
 
   res.status(200).json({
     success: true,

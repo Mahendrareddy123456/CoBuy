@@ -25,6 +25,7 @@ import { SupportPage } from './pages/SupportPage.jsx';
 import { CategoryPage } from './pages/CategoryPage.jsx';
 import { ProductDetailsPage } from './pages/ProductDetailsPage.jsx';
 import { AdminDashboardPage } from './pages/AdminDashboardPage.jsx';
+import { AdminSplitsPage } from './pages/AdminSplitsPage.jsx';
 import { AdminCatalogPage } from './pages/AdminCatalogPage.jsx';
 import { AdminOffersPage } from './pages/AdminOffersPage.jsx';
 import { AdminOrdersPage } from './pages/AdminOrdersPage.jsx';
@@ -98,6 +99,17 @@ export function AppRoutes() {
               redirectTo="/admin/login"
             >
               <AdminDashboardPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/admin/splits"
+          element={
+            <RequireAuth
+              allowedRoles={[USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN]}
+              redirectTo="/admin/login"
+            >
+              <AdminSplitsPage />
             </RequireAuth>
           }
         />

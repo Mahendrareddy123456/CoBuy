@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { Radio, Plus, Calculator } from 'lucide-react';
-import { rupeesToPaise } from '@cobuy/shared';
+import { Radio, Plus, Calculator, Shield } from 'lucide-react';
+import { USER_ROLES, rupeesToPaise } from '@cobuy/shared';
 import { useAppDispatch, useAppSelector } from '../app/hooks.js';
 import { fetchLivePools } from '../features/pools/poolSlice.js';
 import { FilterToolbar } from '../components/feed/FilterToolbar.jsx';
@@ -13,6 +13,8 @@ export function LiveFeedPage() {
   const dispatch = useAppDispatch();
   const ui = useAppSelector((state) => state.ui);
   const { livePools, status } = useAppSelector((state) => state.pools);
+  const user = useAppSelector((state) => state.auth.user);
+  const isAdmin = user && [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(user.role);
 
   useEffect(() => {
     const params = {
@@ -52,13 +54,23 @@ export function LiveFeedPage() {
             <span className="font-semibold text-slate-800">{ui.location}</span>
           </p>
         </div>
-        <Link
-          to="/post-split"
-          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:from-indigo-700 hover:to-purple-700"
-        >
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          Post Split
-        </Link>
+        {isAdmin ? (
+          <Link
+            to="/admin/splits"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-slate-800"
+          >
+            <Shield className="h-4 w-4" aria-hidden="true" />
+            Manage Splits
+          </Link>
+        ) : (
+          <Link
+            to="/post-split"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:from-indigo-700 hover:to-purple-700"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            Post Split
+          </Link>
+        )}
       </div>
 
       <FilterToolbar />
@@ -69,16 +81,18 @@ export function LiveFeedPage() {
         <EmptyState
           icon={Radio}
           title="No active splits match your filters"
-          description="No fabricated listings are shown. Create the first split using a verified offer once MongoDB Atlas is connected."
+          description="No fabricated listings are shown. Try adjusting your filters or post a new split to find partners nearby."
           action={
             <>
-              <Link
-                to="/post-split"
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
-              >
-                <Plus className="h-4 w-4" aria-hidden="true" />
-                Post Split
-              </Link>
+              {!isAdmin ? (
+                <Link
+                  to="/post-split"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  Post Split
+                </Link>
+              ) : null}
               <Link
                 to="/calculator"
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"

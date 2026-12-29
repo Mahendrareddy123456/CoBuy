@@ -2,15 +2,27 @@ import mongoose from 'mongoose';
 import { z } from 'zod';
 import {
   COMPLAINT_STATUSES,
+  ORDER_STATUSES,
   PAYMENT_STATUSES,
   POOL_STATUSES,
   REFUND_STATUSES,
   USER_ROLES,
 } from '@cobuy/shared';
-import { Complaint, Payment, Pool, Refund, User } from '../../models/index.js';
+import {
+  Complaint,
+  Order,
+  Payment,
+  Pool,
+  PoolParticipant,
+  Refund,
+  User,
+} from '../../models/index.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
+import { runInTransaction } from '../../utils/transaction.js';
 import { recordAuditLog } from '../../services/audit.service.js';
+import { removePoolCascade } from '../../services/poolCleanup.service.js';
+import { notifyUsers } from '../../services/notification.service.js';
 
 const updateRoleSchema = z.object({
   role: z.enum(Object.values(USER_ROLES)),
@@ -51,7 +63,8 @@ export const getAdminOverview = asyncHandler(async (_req, res) => {
   const [
     totalCustomers,
     activeSplits,
-    completedSplits,
+    completedPoolCount,
+    fulfilledOrders,
     totalTransactions,
     pendingPayments,
     totalRefunds,
@@ -63,6 +76,7 @@ export const getAdminOverview = asyncHandler(async (_req, res) => {
       status: { $in: [POOL_STATUSES.OPEN, POOL_STATUSES.FULL, POOL_STATUSES.AWAITING_PAYMENT] },
     }),
     Pool.countDocuments({ status: POOL_STATUSES.COMPLETED }),
+    Order.countDocuments({ status: ORDER_STATUSES.FULFILLED }).catch(() => 0),
     Payment.countDocuments({ status: PAYMENT_STATUSES.CAPTURED }),
     Payment.countDocuments({ status: PAYMENT_STATUSES.CREATED }),
     Refund.countDocuments({}),
@@ -72,6 +86,8 @@ export const getAdminOverview = asyncHandler(async (_req, res) => {
     ]),
     Pool.aggregate([{ $group: { _id: '$categorySlug', count: { $sum: 1 } } }]),
   ]);
+
+  const completedSplits = Math.max(completedPoolCount, fulfilledOrders);
 
   const grossCapturedPaise = revenueAgg[0]?.totalPaise ?? 0;
 
@@ -226,4 +242,83 @@ export const listAdminRefunds = asyncHandler(async (_req, res) => {
     .lean();
   const pendingCount = refunds.filter((r) => r.status === REFUND_STATUSES.REQUESTED).length;
   res.status(200).json({ success: true, data: { refunds, pendingCount } });
+});
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export const listAdminPools = asyncHandler(async (req, res) => {
+  const filter = {};
+  if (req.query.status && req.query.status !== 'all') {
+    filter.status = String(req.query.status).trim().toUpperCase();
+  }
+  if (req.query.category && req.query.category !== 'all') {
+    filter.categorySlug = String(req.query.category).trim().toLowerCase();
+  }
+  if (req.query.q && String(req.query.q).trim()) {
+    const rx = new RegExp(escapeRegex(String(req.query.q).trim()), 'i');
+    filter.$or = [{ title: rx }, { retailer: rx }, { city: rx }, { shareCode: rx }];
+  }
+
+  const rawPools = await Pool.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+  const creatorIds = [...new Set(rawPools.map((p) => String(p.creatorId)))];
+  const creators =
+    creatorIds.length > 0
+      ? await User.find({ _id: { $in: creatorIds } })
+          .select('name email')
+          .lean()
+      : [];
+  const creatorMap = new Map(creators.map((u) => [String(u._id), u]));
+
+  const pools = rawPools.map((p) => {
+    const creator = creatorMap.get(String(p.creatorId));
+    return {
+      ...p,
+      availableSlots: Math.max(0, (p.maxParticipants || 0) - (p.currentParticipants || 0)),
+      creator: creator ? { id: String(creator._id), name: creator.name, email: creator.email } : null,
+    };
+  });
+
+  res.status(200).json({ success: true, data: { pools } });
+});
+
+export const deleteAdminPool = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) throw ApiError.badRequest('Invalid pool id');
+
+  const pool = await Pool.findById(id);
+  if (!pool) throw ApiError.notFound('Split not found', 'POOL_NOT_FOUND');
+
+  const participants = await PoolParticipant.find({ poolId: pool._id }).select('userId').lean();
+  const recipientIds = (participants || []).map((p) => p.userId);
+
+  const removed = await runInTransaction((session) =>
+    removePoolCascade({
+      pool,
+      req,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      action: 'ADMIN_POOL_REMOVED',
+      session,
+    })
+  );
+
+  if (recipientIds.length > 0) {
+    await notifyUsers({
+      userIds: recipientIds,
+      excludeUserIds: [req.user._id],
+      type: 'POOL_REMOVED',
+      title: `Split removed: ${pool.title}`,
+      message: `The split "${pool.title}" (${pool.retailer}) was removed by an administrator.`,
+      ctaLabel: 'Browse Live Feed',
+      ctaPath: '/feed',
+      data: { poolId: String(pool._id), shareCode: pool.shareCode || '' },
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    data: { deleted: removed },
+  });
 });

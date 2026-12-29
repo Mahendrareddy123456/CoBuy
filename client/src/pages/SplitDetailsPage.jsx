@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Copy,
@@ -10,6 +10,7 @@ import {
   AlertCircle,
   CheckCircle2,
   CreditCard,
+  Trash2,
 } from 'lucide-react';
 import { formatINR, USER_ROLES, rupeesToPaise } from '@cobuy/shared';
 import { useAppDispatch, useAppSelector } from '../app/hooks.js';
@@ -20,6 +21,7 @@ import { StatusPill } from '../components/ui/StatusPill.jsx';
 
 export function SplitDetailsPage() {
   const { idOrCode } = useParams();
+  const navigate = useNavigate();
   const dispatch = useAppDispatch();
   const { selectedDetail, detailStatus, error } = useAppSelector((state) => state.pools);
   const user = useAppSelector((state) => state.auth.user);
@@ -333,8 +335,48 @@ export function SplitDetailsPage() {
 
         {/* Actions Sidebar */}
         <aside className="space-y-4 lg:col-span-4">
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-card">
-            <h2 className="text-base font-bold text-slate-900">Join This Split</h2>
+          {isAdmin ? (
+            <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-6 shadow-card">
+              <h2 className="text-base font-bold text-slate-900">Admin Moderation</h2>
+              <p className="text-sm text-slate-600">
+                Admin accounts can only view and remove splits. Participants will be notified if you
+                remove this split.
+              </p>
+              <button
+                type="button"
+                disabled={actionStatus.loading}
+                onClick={async () => {
+                  const ok = window.confirm(
+                    `Remove split "${pool.title}" (${pool.shareCode})?`
+                  );
+                  if (!ok) return;
+                  setActionStatus({ loading: true, ok: '', err: '' });
+                  try {
+                    await apiClient.delete(`/admin/pools/${pool._id}`);
+                    navigate('/admin/splits');
+                  } catch (err) {
+                    setActionStatus({
+                      loading: false,
+                      ok: '',
+                      err: err.message || 'Failed to remove split',
+                    });
+                  }
+                }}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+              >
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                {actionStatus.loading ? 'Removing…' : 'Remove Split'}
+              </button>
+              <Link
+                to="/admin/splits"
+                className="inline-flex w-full items-center justify-center rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Back to Manage Splits
+              </Link>
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-card">
+              <h2 className="text-base font-bold text-slate-900">Join This Split</h2>
             {!user ? (
               <div className="mt-3 space-y-3 text-sm text-slate-600">
                 <p>Sign in to reserve a slot and lock in your proportional savings.</p>
@@ -430,6 +472,7 @@ export function SplitDetailsPage() {
               </form>
             )}
           </div>
+          )}
 
           {canPayShare ? (
             <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-6 shadow-card">
@@ -454,7 +497,7 @@ export function SplitDetailsPage() {
             </div>
           ) : null}
 
-          {(isCreator || isAdmin) && ['OPEN', 'FULL'].includes(pool.status) ? (
+          {isCreator && !isAdmin && ['OPEN', 'FULL'].includes(pool.status) ? (
             <div className="space-y-2 rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
               <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
                 Host Controls

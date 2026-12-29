@@ -8,7 +8,7 @@ process.env.JWT_ACCESS_SECRET = crypto.randomBytes(32).toString('hex');
 process.env.JWT_REFRESH_SECRET = crypto.randomBytes(32).toString('hex');
 
 const { createApp } = await import('../app.js');
-const { User, Pool, Payment, Refund, Complaint, Notification, AuditLog } = await import(
+const { User, Pool, Order, Payment, Refund, Complaint, Notification, AuditLog } = await import(
   '../models/index.js'
 );
 const { signAccessToken } = await import('../utils/tokens.js');
@@ -40,6 +40,7 @@ beforeAll(() => {
   );
   jest.spyOn(User, 'countDocuments').mockImplementation(async () => 4);
   jest.spyOn(Pool, 'countDocuments').mockImplementation(async () => 2);
+  jest.spyOn(Order, 'countDocuments').mockImplementation(async () => 2);
   jest.spyOn(Pool, 'aggregate').mockImplementation(async () => [{ _id: 'eyewear', count: 2 }]);
   jest.spyOn(Payment, 'countDocuments').mockImplementation(async () => 3);
   jest.spyOn(Payment, 'aggregate').mockImplementation(async () => [{ _id: null, totalPaise: 500000 }]);

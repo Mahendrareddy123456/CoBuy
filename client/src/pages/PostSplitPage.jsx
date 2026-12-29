@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { AlertCircle, Calculator, Lock, Info } from 'lucide-react';
-import { CATEGORY_SLUGS, OFFER_TYPES, rupeesToPaise } from '@cobuy/shared';
+import { AlertCircle, Calculator, Lock, Info, Shield } from 'lucide-react';
+import { CATEGORY_SLUGS, OFFER_TYPES, USER_ROLES, rupeesToPaise } from '@cobuy/shared';
 import { useAppSelector } from '../app/hooks.js';
 import { apiClient } from '../services/api.js';
 import { POPULAR_LOCATIONS } from '../config/categories.js';
@@ -55,6 +55,26 @@ export function PostSplitPage() {
               className="rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
             >
               Sign In
+            </Link>
+          }
+        />
+      </div>
+    );
+  }
+
+  if ([USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(user.role)) {
+    return (
+      <div className="mx-auto max-w-4xl px-4 py-12">
+        <EmptyState
+          icon={Shield}
+          title="Customer accounts only"
+          description="Administrators can only view and remove splits from the Admin Console. Sign in with a customer account to post a new split."
+          action={
+            <Link
+              to="/admin/splits"
+              className="rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+            >
+              Manage Splits
             </Link>
           }
         />

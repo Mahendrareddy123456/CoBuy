@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { Layers, Lock, Plus } from 'lucide-react';
+import { Layers, Lock, Plus, Shield } from 'lucide-react';
+import { USER_ROLES } from '@cobuy/shared';
 import { useAppDispatch, useAppSelector } from '../app/hooks.js';
 import { fetchMyPools } from '../features/pools/poolSlice.js';
 import { PoolCard } from '../components/feed/PoolCard.jsx';
@@ -9,7 +10,9 @@ import { EmptyState } from '../components/ui/EmptyState.jsx';
 export function MySplitsPage() {
   const dispatch = useAppDispatch();
   const user = useAppSelector((state) => state.auth.user);
+  const isAdmin = user && [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(user.role);
   const { myPools, myStatus } = useAppSelector((state) => state.pools);
+  const visiblePools = myPools.filter((pool) => pool.status !== 'COMPLETED');
 
   useEffect(() => {
     if (user) {
@@ -26,13 +29,21 @@ export function MySplitsPage() {
             Track pools you hosted or joined, payment deadlines, and locked pricing snapshots.
           </p>
         </div>
-        {user ? (
+        {user && !isAdmin ? (
           <Link
             to="/post-split"
             className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             Post Split
+          </Link>
+        ) : isAdmin ? (
+          <Link
+            to="/admin/splits"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+          >
+            <Shield className="h-4 w-4" aria-hidden="true" />
+            Manage Splits
           </Link>
         ) : null}
       </div>
@@ -54,11 +65,11 @@ export function MySplitsPage() {
         />
       ) : myStatus === 'loading' ? (
         <p className="py-12 text-center text-sm text-slate-500">Loading your splits…</p>
-      ) : myPools.length === 0 ? (
+      ) : visiblePools.length === 0 ? (
         <EmptyState
           icon={Layers}
           title="You have not joined any splits yet"
-          description="Browse the Live Feed to join an eligible pool or post a new split using a verified offer."
+          description="Browse the Live Feed to join an eligible pool or post a new split requirement."
           action={
             <Link
               to="/feed"
@@ -70,7 +81,7 @@ export function MySplitsPage() {
         />
       ) : (
         <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-          {myPools.map((pool) => (
+          {visiblePools.map((pool) => (
             <PoolCard key={pool._id} pool={pool} />
           ))}
         </div>

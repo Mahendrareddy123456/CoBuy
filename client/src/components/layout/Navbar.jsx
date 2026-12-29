@@ -155,13 +155,23 @@ export function Navbar() {
             </Link>
           )}
 
-          <Link
-            to="/post-split"
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:from-indigo-700 hover:to-purple-700 hover:shadow"
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            Post Split
-          </Link>
+          {!isAdmin ? (
+            <Link
+              to="/post-split"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:from-indigo-700 hover:to-purple-700 hover:shadow"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Post Split
+            </Link>
+          ) : (
+            <Link
+              to="/admin/splits"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-800"
+            >
+              <Shield className="h-4 w-4" aria-hidden="true" />
+              Manage Splits
+            </Link>
+          )}
         </div>
 
         {/* Mobile menu button */}
@@ -232,14 +242,25 @@ export function Navbar() {
                 ) : null}
               </NavLink>
             ) : null}
-            <Link
-              to="/post-split"
-              onClick={() => setMobileOpen(false)}
-              className="mt-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2.5 text-sm font-semibold text-white"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              Post Split
-            </Link>
+            {!isAdmin ? (
+              <Link
+                to="/post-split"
+                onClick={() => setMobileOpen(false)}
+                className="mt-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2.5 text-sm font-semibold text-white"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                Post Split
+              </Link>
+            ) : (
+              <Link
+                to="/admin/splits"
+                onClick={() => setMobileOpen(false)}
+                className="mt-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white"
+              >
+                <Shield className="h-4 w-4" aria-hidden="true" />
+                Manage Splits
+              </Link>
+            )}
           </nav>
         </div>
       ) : null}
