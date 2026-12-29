@@ -26,9 +26,11 @@ import { emitToPool, SOCKET_EVENTS } from '../../sockets/index.js';
 import { recordAuditLog } from '../../services/audit.service.js';
 import {
   createPoolSchema,
+  createRequirementPoolSchema,
   joinPoolSchema,
   lockPoolSchema,
 } from './pool.validators.js';
+import { toSlug } from '../catalog/product.validators.js';
 
 function parseOrThrow(schema, payload) {
   const parsed = schema.safeParse(payload);
@@ -417,6 +419,145 @@ export const createPool = asyncHandler(async (req, res) => {
   });
 });
 
+/**
+ * Allows any authenticated customer to post their own split requirement directly
+ * without waiting for an admin-pre-created product or pre-verified offer.
+ * Honest trust: offer starts as PENDING_REVIEW and verifiedOfferHolder is false
+ * until explicitly verified by an administrator.
+ */
+export const createRequirementPool = asyncHandler(async (req, res) => {
+  const data = parseOrThrow(createRequirementPoolSchema, req.body);
+
+  const result = await runInTransaction(async (session) => {
+    const category = await withSession(
+      Category.findOne({ slug: data.categorySlug, isActive: true }),
+      session
+    );
+    if (!category) {
+      throw ApiError.badRequest(
+        `Unknown or inactive category: ${data.categorySlug}`,
+        null,
+        'INVALID_CATEGORY'
+      );
+    }
+
+    const offer = await Offer.create({
+      title: data.title,
+      description: data.description,
+      offerType: data.offerType,
+      categorySlug: data.categorySlug,
+      retailer: data.retailer,
+      brand: data.brand || '',
+      mallOrVenue: data.mallOrVenue || '',
+      city: data.city,
+      promoCode: data.promoCode || '',
+      discountPercent: data.discountPercent || 0,
+      flatDiscountPaise: data.flatDiscountPaise || 0,
+      minParticipants: data.minParticipants,
+      maxParticipants: data.maxParticipants,
+      validFrom: new Date(),
+      validUntil: data.expiresAt,
+      verificationStatus: OFFER_VERIFICATION_STATUSES.PENDING_REVIEW,
+      isActive: true,
+      createdBy: req.user._id,
+    });
+
+    const uniqueSuffix = crypto.randomBytes(3).toString('hex');
+    const moviePayload = data.movieDetails
+      ? {
+          ...data.movieDetails,
+          bookingExpiresAt: data.movieDetails.bookingExpiresAt || data.expiresAt,
+        }
+      : undefined;
+
+    const product = await Product.create({
+      title: data.itemTitle,
+      slug: `${toSlug(data.itemTitle)}-${uniqueSuffix}`,
+      description: data.description,
+      categoryId: category._id,
+      categorySlug: data.categorySlug,
+      brand: data.brand || data.retailer,
+      retailer: data.retailer,
+      mallOrVenue: data.mallOrVenue || '',
+      city: data.city,
+      pricePaise: data.itemPricePaise,
+      stockQuantity: Math.max(data.quantity, data.maxParticipants),
+      eyewearDetails: data.eyewearDetails,
+      fashionDetails: data.fashionDetails,
+      movieDetails: moviePayload,
+      isActive: true,
+      createdBy: req.user._id,
+    });
+
+    const shareCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const originalTotal = product.pricePaise * data.quantity;
+
+    const pool = await Pool.create({
+      shareCode,
+      title: data.title,
+      description: data.description,
+      creatorId: req.user._id,
+      categoryId: category._id,
+      categorySlug: data.categorySlug,
+      offerId: offer._id,
+      retailer: data.retailer,
+      brand: data.brand || product.brand,
+      mallOrVenue: data.mallOrVenue || '',
+      city: data.city,
+      status: POOL_STATUSES.OPEN,
+      minParticipants: data.minParticipants,
+      maxParticipants: data.maxParticipants,
+      currentParticipants: 1,
+      expiresAt: data.expiresAt,
+      estimatedOriginalTotalPaise: originalTotal,
+      estimatedSavingsPaise: 0,
+      verifiedOfferHolder: false,
+    });
+
+    const participant = await PoolParticipant.create({
+      poolId: pool._id,
+      userId: req.user._id,
+      productId: product._id,
+      quantity: data.quantity,
+      selectedVariant: data.selectedVariant || {},
+      originalValuePaise: product.pricePaise,
+      status: PARTICIPANT_STATUSES.JOINED,
+      isCreator: true,
+    });
+
+    await InventoryReservation.create({
+      poolId: pool._id,
+      participantId: participant._id,
+      productId: product._id,
+      quantity: data.quantity,
+      status: 'RESERVED',
+      expiresAt: data.expiresAt,
+    });
+
+    await PoolEvent.create({
+      poolId: pool._id,
+      eventType: 'POOL_CREATED',
+      actorId: req.user._id,
+      toStatus: POOL_STATUSES.OPEN,
+      metadata: { shareCode, mode: 'CUSTOMER_REQUIREMENT' },
+    });
+
+    return { pool, offer, product, participant };
+  });
+
+  emitToPool(String(result.pool._id), SOCKET_EVENTS.CAPACITY_UPDATED, {
+    poolId: String(result.pool._id),
+    currentParticipants: 1,
+    maxParticipants: result.pool.maxParticipants,
+    status: result.pool.status,
+  });
+
+  res.status(201).json({
+    success: true,
+    data: result,
+  });
+});
+
 export const joinPool = asyncHandler(async (req, res) => {
   const { id } = req.params;
   if (!mongoose.isValidObjectId(id)) {
@@ -446,8 +587,70 @@ export const joinPool = asyncHandler(async (req, res) => {
     }
 
     const offer = await withSession(Offer.findById(existingPool.offerId), session);
-    const product = await withSession(Product.findById(data.productId), session);
-    await validateProductEligibility({ product, offer, quantity: data.quantity, session });
+    let product;
+    if (data.productId) {
+      product = await withSession(Product.findById(data.productId), session);
+      await validateProductEligibility({ product, offer, quantity: data.quantity, session });
+    } else {
+      // Customer joins by posting their own matching item/ticket requirement
+      const ci = data.customItem;
+      const suffix = crypto.randomBytes(3).toString('hex');
+      const hostParticipant = await withSession(
+        PoolParticipant.findOne({ poolId: existingPool._id, isCreator: true }),
+        session
+      );
+      const hostProduct = hostParticipant
+        ? await withSession(Product.findById(hostParticipant.productId), session)
+        : null;
+
+      product = await Product.create({
+        title: ci.title,
+        slug: `${toSlug(ci.title)}-${suffix}`,
+        categoryId: existingPool.categoryId,
+        categorySlug: existingPool.categorySlug,
+        brand: ci.brand || existingPool.brand || existingPool.retailer,
+        retailer: existingPool.retailer,
+        mallOrVenue: existingPool.mallOrVenue || '',
+        city: existingPool.city,
+        pricePaise: ci.pricePaise,
+        stockQuantity: Math.max(1, data.quantity),
+        eyewearDetails:
+          existingPool.categorySlug === CATEGORY_SLUGS.EYEWEAR
+            ? {
+                productType: hostProduct?.eyewearDetails?.productType || 'eyeglasses',
+                frameShape:
+                  ci.selectedVariant?.frameShape ||
+                  hostProduct?.eyewearDetails?.frameShape ||
+                  'Custom',
+              }
+            : undefined,
+        fashionDetails:
+          existingPool.categorySlug === CATEGORY_SLUGS.FASHION
+            ? {
+                productType: hostProduct?.fashionDetails?.productType || 'mens_clothing',
+                size: ci.selectedVariant?.size || hostProduct?.fashionDetails?.size || 'Standard',
+                color: ci.selectedVariant?.color || hostProduct?.fashionDetails?.color || 'Standard',
+              }
+            : undefined,
+        movieDetails:
+          existingPool.categorySlug === CATEGORY_SLUGS.MOVIES
+            ? {
+                movieTitle: hostProduct?.movieDetails?.movieTitle || ci.title,
+                cinemaChain: hostProduct?.movieDetails?.cinemaChain || existingPool.retailer,
+                theaterName: hostProduct?.movieDetails?.theaterName || existingPool.mallOrVenue || 'TBD',
+                showDate: hostProduct?.movieDetails?.showDate || existingPool.expiresAt,
+                showTime: hostProduct?.movieDetails?.showTime || '19:00',
+                seatCategory:
+                  ci.selectedVariant?.seatCategory ||
+                  hostProduct?.movieDetails?.seatCategory ||
+                  'Regular',
+                bookingExpiresAt: existingPool.expiresAt,
+              }
+            : undefined,
+        isActive: true,
+        createdBy: req.user._id,
+      });
+    }
 
     // Atomic capacity guard preventing race-condition over-booking
     const updatedPool = await Pool.findOneAndUpdate(

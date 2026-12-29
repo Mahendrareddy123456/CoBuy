@@ -3,6 +3,7 @@ import { requireAuth } from '../../middleware/auth.js';
 import {
   cancelPool,
   createPool,
+  createRequirementPool,
   getPoolDetail,
   joinPool,
   listMyPools,
@@ -19,6 +20,7 @@ router.get('/:idOrCode', getPoolDetail);
 
 // Authenticated pooling actions
 router.post('/', requireAuth, createPool);
+router.post('/requirement', requireAuth, createRequirementPool);
 router.post('/:id/join', requireAuth, joinPool);
 router.post('/:id/lock', requireAuth, lockPool);
 router.post('/:id/cancel', requireAuth, cancelPool);

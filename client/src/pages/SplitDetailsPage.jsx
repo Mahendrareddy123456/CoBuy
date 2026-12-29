@@ -11,7 +11,7 @@ import {
   CheckCircle2,
   CreditCard,
 } from 'lucide-react';
-import { formatINR, USER_ROLES } from '@cobuy/shared';
+import { formatINR, USER_ROLES, rupeesToPaise } from '@cobuy/shared';
 import { useAppDispatch, useAppSelector } from '../app/hooks.js';
 import { clearPoolDetail, fetchPoolDetail } from '../features/pools/poolSlice.js';
 import { apiClient } from '../services/api.js';
@@ -27,6 +27,8 @@ export function SplitDetailsPage() {
   const [copied, setCopied] = useState(false);
   const [products, setProducts] = useState([]);
   const [selectedProductId, setSelectedProductId] = useState('');
+  const [joinMode, setJoinMode] = useState('custom');
+  const [customJoin, setCustomJoin] = useState({ title: '', brand: '', priceRupees: '' });
   const [actionStatus, setActionStatus] = useState({ loading: false, ok: '', err: '' });
 
   useEffect(() => {
@@ -159,10 +161,31 @@ export function SplitDetailsPage() {
 
   const handleJoin = async (e) => {
     e.preventDefault();
-    if (!selectedProductId) return;
     setActionStatus({ loading: true, ok: '', err: '' });
     try {
-      await apiClient.post(`/pools/${pool._id}/join`, { productId: selectedProductId, quantity: 1 });
+      let body;
+      if (joinMode === 'catalog' && selectedProductId) {
+        body = { productId: selectedProductId, quantity: 1 };
+      } else {
+        const priceNum = Number(customJoin.priceRupees);
+        if (!customJoin.title.trim() || !Number.isFinite(priceNum) || priceNum <= 0) {
+          setActionStatus({
+            loading: false,
+            ok: '',
+            err: 'Enter your item/ticket name and a positive price in rupees.',
+          });
+          return;
+        }
+        body = {
+          quantity: 1,
+          customItem: {
+            title: customJoin.title.trim(),
+            brand: customJoin.brand.trim(),
+            pricePaise: rupeesToPaise(priceNum),
+          },
+        };
+      }
+      await apiClient.post(`/pools/${pool._id}/join`, body);
       setActionStatus({ loading: false, ok: 'Successfully joined this pool!', err: '' });
       dispatch(fetchPoolDetail(idOrCode));
     } catch (err) {
@@ -235,6 +258,9 @@ export function SplitDetailsPage() {
             <CategoryBadge slug={pool.categorySlug} />
             <StatusPill tone="info">{pool.status}</StatusPill>
             {pool.offer?.offerType ? <StatusPill tone="success">{pool.offer.offerType}</StatusPill> : null}
+            {pool.offer?.verificationStatus === 'PENDING_REVIEW' ? (
+              <StatusPill tone="warning">Community Requirement • Offer Unverified</StatusPill>
+            ) : null}
           </div>
 
           <div>
@@ -329,24 +355,74 @@ export function SplitDetailsPage() {
               </p>
             ) : (
               <form onSubmit={handleJoin} className="mt-4 space-y-3">
-                <label className="block text-xs font-semibold text-slate-600">
-                  Select eligible {pool.categorySlug} product
-                </label>
-                <select
-                  value={selectedProductId}
-                  onChange={(e) => setSelectedProductId(e.target.value)}
-                  required
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm"
-                >
-                  {products.map((prod) => (
-                    <option key={prod._id} value={prod._id}>
-                      {prod.title} — {formatINR(prod.pricePaise)}
-                    </option>
-                  ))}
-                </select>
+                {products.length > 0 ? (
+                  <div className="flex gap-1.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setJoinMode('custom')}
+                      className={`rounded-lg px-2.5 py-1 font-semibold ${
+                        joinMode === 'custom'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      My Requirement
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setJoinMode('catalog')}
+                      className={`rounded-lg px-2.5 py-1 font-semibold ${
+                        joinMode === 'catalog'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      Catalog Item
+                    </button>
+                  </div>
+                ) : null}
+
+                {joinMode === 'catalog' && products.length > 0 ? (
+                  <select
+                    value={selectedProductId}
+                    onChange={(e) => setSelectedProductId(e.target.value)}
+                    required
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm"
+                  >
+                    {products.map((prod) => (
+                      <option key={prod._id} value={prod._id}>
+                        {prod.title} — {formatINR(prod.pricePaise)}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="space-y-2.5">
+                    <input
+                      type="text"
+                      required
+                      placeholder={`Your ${pool.categorySlug} item / ticket name`}
+                      value={customJoin.title}
+                      onChange={(e) => setCustomJoin({ ...customJoin, title: e.target.value })}
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm"
+                    />
+                    <input
+                      type="number"
+                      min="1"
+                      step="0.01"
+                      required
+                      placeholder="Your item price (₹)"
+                      value={customJoin.priceRupees}
+                      onChange={(e) =>
+                        setCustomJoin({ ...customJoin, priceRupees: e.target.value })
+                      }
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm tabular-nums"
+                    />
+                  </div>
+                )}
+
                 <button
                   type="submit"
-                  disabled={actionStatus.loading || products.length === 0}
+                  disabled={actionStatus.loading}
                   className="w-full rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2.5 text-sm font-bold text-white hover:from-indigo-700 hover:to-purple-700 disabled:opacity-50"
                 >
                   {actionStatus.loading ? 'Joining…' : 'Join Split'}
