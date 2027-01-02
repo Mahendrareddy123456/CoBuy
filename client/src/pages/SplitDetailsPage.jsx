@@ -18,6 +18,7 @@ import { clearPoolDetail, fetchPoolDetail } from '../features/pools/poolSlice.js
 import { apiClient } from '../services/api.js';
 import { CategoryBadge } from '../components/ui/CategoryBadge.jsx';
 import { StatusPill } from '../components/ui/StatusPill.jsx';
+import { PoolChatBox } from '../components/pool/PoolChatBox.jsx';
 
 export function SplitDetailsPage() {
   const { idOrCode } = useParams();
@@ -317,6 +318,15 @@ export function SplitDetailsPage() {
               </table>
             </div>
           </div>
+
+          {alreadyJoined && !isAdmin ? (
+            <PoolChatBox
+              poolId={pool._id}
+              currentUserId={user.id}
+              participantCount={participants.length}
+              poolStatus={pool.status}
+            />
+          ) : null}
 
           {events.length > 0 ? (
             <div>

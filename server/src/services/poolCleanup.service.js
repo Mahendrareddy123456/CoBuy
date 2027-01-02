@@ -1,4 +1,10 @@
-import { InventoryReservation, Pool, PoolEvent, PoolParticipant } from '../models/index.js';
+import {
+  InventoryReservation,
+  Pool,
+  PoolEvent,
+  PoolMessage,
+  PoolParticipant,
+} from '../models/index.js';
 import { logger } from '../config/logger.js';
 import { recordAuditLog } from './audit.service.js';
 import { emitToPool, SOCKET_EVENTS } from '../sockets/index.js';
@@ -37,6 +43,7 @@ export async function removePoolCascade({
     withSession(InventoryReservation.deleteMany({ poolId: pool._id }), session),
     withSession(PoolParticipant.deleteMany({ poolId: pool._id }), session),
     withSession(PoolEvent.deleteMany({ poolId: pool._id }), session),
+    withSession(PoolMessage.deleteMany({ poolId: pool._id }), session),
   ]);
 
   await withSession(Pool.deleteOne({ _id: pool._id }), session);

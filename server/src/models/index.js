@@ -7,6 +7,7 @@ export { Offer } from './Offer.js';
 export { Pool } from './Pool.js';
 export { PoolParticipant } from './PoolParticipant.js';
 export { PoolEvent } from './PoolEvent.js';
+export { PoolMessage } from './PoolMessage.js';
 export { InventoryReservation } from './InventoryReservation.js';
 export { Order } from './Order.js';
 export { OrderItem } from './OrderItem.js';

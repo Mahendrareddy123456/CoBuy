@@ -13,6 +13,7 @@ const {
   Pool,
   PoolParticipant,
   PoolEvent,
+  PoolMessage,
   InventoryReservation,
   Product,
   Order,
@@ -87,6 +88,7 @@ beforeAll(() => {
     events = events.filter((e) => String(e.poolId) !== String(filter.poolId));
     return { deletedCount: 1 };
   });
+  jest.spyOn(PoolMessage, 'deleteMany').mockImplementation(async () => ({ deletedCount: 0 }));
   jest.spyOn(InventoryReservation, 'deleteMany').mockImplementation(async () => ({ deletedCount: 0 }));
   jest.spyOn(PoolParticipant, 'find').mockImplementation((filter) =>
     queryable(participants.filter((p) => String(p.poolId) === String(filter.poolId)))

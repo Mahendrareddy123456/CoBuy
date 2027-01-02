@@ -11,6 +11,7 @@ import {
   listPools,
   lockPool,
 } from './pool.controller.js';
+import { listPoolMessages, sendPoolMessage } from './poolMessage.controller.js';
 
 const router = Router();
 
@@ -25,5 +26,9 @@ router.post('/requirement', requireAuth, requireRoles(USER_ROLES.CUSTOMER), crea
 router.post('/:id/join', requireAuth, requireRoles(USER_ROLES.CUSTOMER), joinPool);
 router.post('/:id/lock', requireAuth, requireRoles(USER_ROLES.CUSTOMER), lockPool);
 router.post('/:id/cancel', requireAuth, cancelPool);
+
+// Private participant-only chat inside a shared pool
+router.get('/:id/messages', requireAuth, listPoolMessages);
+router.post('/:id/messages', requireAuth, sendPoolMessage);
 
 export default router;
