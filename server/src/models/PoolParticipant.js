@@ -31,6 +31,10 @@ const poolParticipantSchema = new mongoose.Schema(
       index: true,
     },
     isCreator: { type: Boolean, default: false },
+    excludedUserIds: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+      default: [],
+    },
     pricingSnapshot: { type: participantPricingSnapshotSchema, default: null },
     paymentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Payment', default: null },
     joinedAt: { type: Date, default: Date.now },

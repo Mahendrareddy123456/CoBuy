@@ -8,11 +8,11 @@ import {
   deleteOwnPool,
   getPoolDetail,
   joinPool,
+  leaveMatch,
   leavePool,
   listMyPools,
   listPools,
   lockPool,
-  removePartnerFromPool,
 } from './pool.controller.js';
 import { listPoolMessages, sendPoolMessage } from './poolMessage.controller.js';
 
@@ -28,12 +28,7 @@ router.post('/', requireAuth, requireRoles(USER_ROLES.CUSTOMER), createPool);
 router.post('/requirement', requireAuth, requireRoles(USER_ROLES.CUSTOMER), createRequirementPool);
 router.post('/:id/join', requireAuth, requireRoles(USER_ROLES.CUSTOMER), joinPool);
 router.post('/:id/lock', requireAuth, requireRoles(USER_ROLES.CUSTOMER), lockPool);
-router.post(
-  '/:id/participants/:participantId/remove',
-  requireAuth,
-  requireRoles(USER_ROLES.CUSTOMER),
-  removePartnerFromPool
-);
+router.post('/:id/leave-match', requireAuth, requireRoles(USER_ROLES.CUSTOMER), leaveMatch);
 router.post('/:id/leave', requireAuth, requireRoles(USER_ROLES.CUSTOMER), leavePool);
 router.post('/:id/cancel', requireAuth, cancelPool);
 router.delete('/:id', requireAuth, requireRoles(USER_ROLES.CUSTOMER), deleteOwnPool);

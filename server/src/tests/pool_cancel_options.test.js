@@ -47,6 +47,7 @@ function makeDoc(arr, data) {
     _id: data._id || new mongoose.Types.ObjectId(),
     createdAt: new Date(),
     version: 0,
+    excludedUserIds: [],
     ...data,
     async save() {
       const idx = arr.findIndex((x) => String(x._id) === String(this._id));
@@ -58,12 +59,16 @@ function makeDoc(arr, data) {
 }
 
 let host;
-let partner;
+let partner1;
+let partner2;
+let outsider;
 let hostToken;
-let partnerToken;
+let partner1Token;
+let outsiderToken;
 let pool;
 let pHost;
-let pPartner;
+let pPartner1;
+let pPartner2;
 
 beforeAll(() => {
   jest.spyOn(User, 'findById').mockImplementation((id) =>
@@ -83,16 +88,6 @@ beforeAll(() => {
     pools = pools.filter((p) => String(p._id) !== String(filter._id));
     return { deletedCount: 1 };
   });
-  jest.spyOn(PoolParticipant, 'findOne').mockImplementation((filter) =>
-    queryable(
-      participants.find((p) => {
-        if (filter._id && String(p._id) !== String(filter._id)) return false;
-        if (filter.poolId && String(p.poolId) !== String(filter.poolId)) return false;
-        if (filter.userId && String(p.userId) !== String(filter.userId)) return false;
-        return true;
-      }) || null
-    )
-  );
   jest.spyOn(PoolParticipant, 'find').mockImplementation((filter) =>
     queryable(participants.filter((p) => String(p.poolId) === String(filter.poolId)))
   );
@@ -130,10 +125,13 @@ beforeAll(() => {
 
 beforeEach(() => {
   host = { _id: new mongoose.Types.ObjectId(), name: 'Asha', email: 'asha@example.com', role: 'CUSTOMER', isActive: true };
-  partner = { _id: new mongoose.Types.ObjectId(), name: 'Ravi', email: 'ravi@example.com', role: 'CUSTOMER', isActive: true };
-  users = [host, partner];
+  partner1 = { _id: new mongoose.Types.ObjectId(), name: 'Ravi', email: 'ravi@example.com', role: 'CUSTOMER', isActive: true };
+  partner2 = { _id: new mongoose.Types.ObjectId(), name: 'Meera', email: 'meera@example.com', role: 'CUSTOMER', isActive: true };
+  outsider = { _id: new mongoose.Types.ObjectId(), name: 'Stranger', email: 's@example.com', role: 'CUSTOMER', isActive: true };
+  users = [host, partner1, partner2, outsider];
   hostToken = signAccessToken(host);
-  partnerToken = signAccessToken(partner);
+  partner1Token = signAccessToken(partner1);
+  outsiderToken = signAccessToken(outsider);
   offers = [];
 
   pool = makeDoc(pools, {
@@ -143,9 +141,9 @@ beforeEach(() => {
     creatorId: host._id,
     status: 'FULL',
     minParticipants: 2,
-    maxParticipants: 2,
-    currentParticipants: 2,
-    estimatedOriginalTotalPaise: 400000,
+    maxParticipants: 3,
+    currentParticipants: 3,
+    estimatedOriginalTotalPaise: 550000,
     estimatedSavingsPaise: 150000,
   });
   pools = [pool];
@@ -158,63 +156,91 @@ beforeEach(() => {
     isCreator: true,
     status: 'JOINED',
   });
-  pPartner = makeDoc(participants, {
+  pPartner1 = makeDoc(participants, {
     poolId: pool._id,
-    userId: partner._id,
+    userId: partner1._id,
     originalValuePaise: 150000,
     quantity: 1,
     isCreator: false,
     status: 'JOINED',
   });
-  participants = [pHost, pPartner];
+  pPartner2 = makeDoc(participants, {
+    poolId: pool._id,
+    userId: partner2._id,
+    originalValuePaise: 150000,
+    quantity: 1,
+    isCreator: false,
+    status: 'JOINED',
+  });
+  participants = [pHost, pPartner1, pPartner2];
   events = [];
   messages = [{ _id: new mongoose.Types.ObjectId(), poolId: pool._id, text: 'Hi!' }];
   notifications = [];
   auditLogs = [];
 });
 
-describe('Cancel pool options (cancel with partner / delete pool / leave)', () => {
-  test('Option 1: host cancels with partner, reopens pool, clears chat, and notifies partner', async () => {
+describe('Cancel Pool — Leave match, Exit pool completely, Delete empty pool', () => {
+  test('1. Leave this match disconnects only the selected pair and keeps remaining pool active', async () => {
     const res = await request(app)
-      .post(`/api/v1/pools/${pool._id}/participants/${pPartner._id}/remove`)
-      .set('Authorization', `Bearer ${hostToken}`);
+      .post(`/api/v1/pools/${pool._id}/leave-match`)
+      .set('Authorization', `Bearer ${hostToken}`)
+      .send({ participantId: String(pPartner1._id) });
 
     expect(res.status).toBe(200);
-    expect(pool.status).toBe('OPEN');
-    expect(pool.currentParticipants).toBe(1);
-    expect(pool.estimatedSavingsPaise).toBe(0);
-    expect(participants).toHaveLength(1);
-    expect(messages).toHaveLength(0);
-    expect(notifications.some((n) => n.type === 'PARTICIPANT_REMOVED' && String(n.userId) === String(partner._id))).toBe(true);
+    expect(pool.status).toBe('FULL');
+    expect(participants).toHaveLength(3);
+    expect(pHost.excludedUserIds.map(String)).toContain(String(partner1._id));
+    expect(pPartner1.excludedUserIds.map(String)).toContain(String(host._id));
+    // Partner 2 is completely unaffected
+    expect(pPartner2.excludedUserIds).toHaveLength(0);
+    expect(events.some((e) => e.eventType === 'MATCH_LEFT')).toBe(true);
+    expect(
+      notifications.some((n) => n.type === 'MATCH_LEFT' && String(n.userId) === String(partner1._id))
+    ).toBe(true);
   });
 
-  test('Option 2: host completely deletes pool (cascade cleanup + audit log + notifies partner)', async () => {
+  test('2. Exit pool completely removes only current user, transfers host if creator leaves, and keeps pool active', async () => {
     const res = await request(app)
-      .delete(`/api/v1/pools/${pool._id}`)
+      .post(`/api/v1/pools/${pool._id}/leave`)
       .set('Authorization', `Bearer ${hostToken}`);
 
     expect(res.status).toBe(200);
+    expect(pools).toHaveLength(1);
+    expect(pool.status).toBe('OPEN');
+    expect(pool.currentParticipants).toBe(2);
+    expect(participants).toHaveLength(2);
+    // Ownership transferred so remaining participants can continue using the pool
+    expect(String(pool.creatorId)).toBe(String(partner1._id));
+    expect(pPartner1.isCreator).toBe(true);
+    expect(
+      notifications.some((n) => n.type === 'PARTICIPANT_LEFT' && String(n.userId) === String(partner1._id))
+    ).toBe(true);
+  });
+
+  test('3. Delete Pool is blocked when others remain, and succeeds only for empty pool', async () => {
+    // Non-creator / outsider cannot delete or leave match
+    expect(
+      (await request(app).post(`/api/v1/pools/${pool._id}/leave-match`).set('Authorization', `Bearer ${outsiderToken}`).send({ participantId: String(pPartner1._id) })).status
+    ).toBe(403);
+    expect(
+      (await request(app).delete(`/api/v1/pools/${pool._id}`).set('Authorization', `Bearer ${partner1Token}`)).status
+    ).toBe(403);
+
+    // Host cannot delete while others are still in the pool
+    expect(
+      (await request(app).delete(`/api/v1/pools/${pool._id}`).set('Authorization', `Bearer ${hostToken}`)).status
+    ).toBe(409);
+
+    // Empty pool -> host deletes cleanly after confirmation
+    participants = [pHost];
+    pool.currentParticipants = 1;
+    const delRes = await request(app)
+      .delete(`/api/v1/pools/${pool._id}`)
+      .set('Authorization', `Bearer ${hostToken}`);
+    expect(delRes.status).toBe(200);
     expect(pools).toHaveLength(0);
     expect(participants).toHaveLength(0);
     expect(messages).toHaveLength(0);
     expect(auditLogs.some((a) => a.action === 'POOL_DELETED_BY_HOST')).toBe(true);
-    expect(notifications.some((n) => n.type === 'POOL_CANCELLED' && String(n.userId) === String(partner._id))).toBe(true);
-  });
-
-  test('blocks non-creator partner from deleting entire pool or removing others; allows leaving', async () => {
-    expect(
-      (await request(app).delete(`/api/v1/pools/${pool._id}`).set('Authorization', `Bearer ${partnerToken}`)).status
-    ).toBe(403);
-    expect(
-      (await request(app).post(`/api/v1/pools/${pool._id}/participants/${pHost._id}/remove`).set('Authorization', `Bearer ${partnerToken}`)).status
-    ).toBe(403);
-
-    const leaveRes = await request(app)
-      .post(`/api/v1/pools/${pool._id}/leave`)
-      .set('Authorization', `Bearer ${partnerToken}`);
-    expect(leaveRes.status).toBe(200);
-    expect(pool.status).toBe('OPEN');
-    expect(pool.currentParticipants).toBe(1);
-    expect(notifications.some((n) => n.type === 'PARTICIPANT_LEFT' && String(n.userId) === String(host._id))).toBe(true);
   });
 });

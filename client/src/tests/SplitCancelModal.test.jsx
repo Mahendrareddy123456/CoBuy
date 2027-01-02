@@ -86,26 +86,8 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe('SplitDetailsPage Cancel Modal', () => {
-  test('shows confirm delete from pool when no one else has joined', async () => {
-    mocks.delete.mockResolvedValue({ data: { success: true } });
-    renderSplitDetails({
-      participants: [
-        { _id: 'p1', userId: 'host1', isCreator: true, status: 'JOINED', originalValuePaise: 250000, quantity: 1 },
-      ],
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /cancel pool/i }));
-    expect(screen.getByText(/confirm delete from pool/i)).toBeInTheDocument();
-    expect(screen.queryByText(/cancel with the person/i)).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: /confirm delete/i }));
-    await waitFor(() => {
-      expect(mocks.delete).toHaveBeenCalledWith('/pools/507f1f77bcf86cd799439011');
-    });
-  });
-
-  test('shows 2 options when a partner has joined the pool', async () => {
+describe('SplitDetailsPage Cancel Modal (3 Scenarios)', () => {
+  test('1. Leave this match when other participants have joined', async () => {
     mocks.post.mockResolvedValue({ data: { success: true } });
     renderSplitDetails({
       status: 'FULL',
@@ -116,14 +98,64 @@ describe('SplitDetailsPage Cancel Modal', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: /cancel pool/i }));
-    expect(screen.getByText(/1\. cancel with the person/i)).toBeInTheDocument();
-    expect(screen.getByText(/2\. completely from the pool/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Leave Pool' })).toBeInTheDocument();
+    expect(screen.getByText('How would you like to proceed?')).toBeInTheDocument();
+    expect(screen.getByText('Leave this match')).toBeInTheDocument();
+    expect(screen.getByText('Exit pool completely')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByText(/1\. cancel with the person/i));
+    fireEvent.click(screen.getByText('Leave this match'));
     await waitFor(() => {
       expect(mocks.post).toHaveBeenCalledWith(
-        '/pools/507f1f77bcf86cd799439011/participants/p2/remove'
+        '/pools/507f1f77bcf86cd799439011/leave-match',
+        { participantId: 'p2' }
       );
+    });
+  });
+
+  test('2. Exit pool completely removes only current user and navigates away', async () => {
+    mocks.post.mockResolvedValue({ data: { success: true } });
+    renderSplitDetails({
+      status: 'FULL',
+      participants: [
+        { _id: 'p1', userId: 'host1', isCreator: true, status: 'JOINED', originalValuePaise: 250000, quantity: 1 },
+        { _id: 'p2', userId: 'partner1', isCreator: false, status: 'JOINED', originalValuePaise: 150000, quantity: 1 },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /cancel pool/i }));
+    fireEvent.click(screen.getByText('Exit pool completely'));
+
+    await waitFor(() => {
+      expect(mocks.post).toHaveBeenCalledWith('/pools/507f1f77bcf86cd799439011/leave');
+      expect(screen.getByText('My Splits Page')).toBeInTheDocument();
+    });
+  });
+
+  test('3. Delete empty pool only after explicit confirmation', async () => {
+    mocks.delete.mockResolvedValue({ data: { success: true } });
+    renderSplitDetails({
+      participants: [
+        { _id: 'p1', userId: 'host1', isCreator: true, status: 'JOINED', originalValuePaise: 250000, quantity: 1 },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /cancel pool/i }));
+    expect(screen.getByRole('heading', { name: 'Delete Pool?' })).toBeInTheDocument();
+    expect(
+      screen.getByText('No other participants have joined this pool yet. Are you sure you want to delete it?')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Keep Pool' })).toBeInTheDocument();
+
+    // Clicking Keep Pool cancels deletion without calling DELETE API
+    fireEvent.click(screen.getByRole('button', { name: 'Keep Pool' }));
+    expect(mocks.delete).not.toHaveBeenCalled();
+
+    // Re-open and confirm Delete Pool
+    fireEvent.click(screen.getByRole('button', { name: /cancel pool/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Pool' }));
+    await waitFor(() => {
+      expect(mocks.delete).toHaveBeenCalledWith('/pools/507f1f77bcf86cd799439011');
+      expect(screen.getByText('My Splits Page')).toBeInTheDocument();
     });
   });
 });
