@@ -13,6 +13,7 @@ export const CATEGORY_SLUGS = Object.freeze({
   EYEWEAR: 'eyewear',
   FASHION: 'fashion',
   MOVIES: 'movies',
+  OTHERS: 'others',
   // Future extensible categories supported by the architecture
   RESTAURANTS: 'restaurants',
   ELECTRONICS: 'electronics',
@@ -24,6 +25,7 @@ export const PRIMARY_CATEGORIES = Object.freeze([
   CATEGORY_SLUGS.EYEWEAR,
   CATEGORY_SLUGS.FASHION,
   CATEGORY_SLUGS.MOVIES,
+  CATEGORY_SLUGS.OTHERS,
 ]);
 
 export const FULFILLMENT_MODES = Object.freeze({

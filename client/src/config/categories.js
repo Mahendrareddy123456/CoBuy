@@ -5,6 +5,7 @@ export const CATEGORY_TABS = [
   { slug: CATEGORY_SLUGS.EYEWEAR, label: 'Eyewear' },
   { slug: CATEGORY_SLUGS.FASHION, label: 'Fashion' },
   { slug: CATEGORY_SLUGS.MOVIES, label: 'Movies' },
+  { slug: CATEGORY_SLUGS.OTHERS, label: 'Others' },
 ];
 
 export const PRIMARY_CATEGORY_CARDS = [
@@ -37,6 +38,16 @@ export const PRIMARY_CATEGORY_CARDS = [
     accentClass: 'from-blue-500 to-cyan-500',
     fulfillmentLabel: 'Digital Ticket Issuance',
     offerHighlights: ['BOGO Tickets', 'Showtime Pools'],
+  },
+  {
+    slug: CATEGORY_SLUGS.OTHERS,
+    name: 'Others',
+    tagline: 'Any other eligible offer — dining, electronics, travel & more',
+    items: ['Dining', 'Electronics', 'Travel', 'Subscriptions', 'Events'],
+    badgeClass: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
+    accentClass: 'from-emerald-500 to-teal-500',
+    fulfillmentLabel: 'Flexible Fulfillment',
+    offerHighlights: ['Custom Splits', 'Shared Promos'],
   },
 ];
 

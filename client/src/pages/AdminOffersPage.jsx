@@ -119,6 +119,7 @@ export function AdminOffersPage() {
             <option value={CATEGORY_SLUGS.EYEWEAR}>Eyewear</option>
             <option value={CATEGORY_SLUGS.FASHION}>Fashion</option>
             <option value={CATEGORY_SLUGS.MOVIES}>Movies</option>
+            <option value={CATEGORY_SLUGS.OTHERS}>Others</option>
           </select>
           <input
             type="text"

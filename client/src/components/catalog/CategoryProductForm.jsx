@@ -14,6 +14,7 @@ export function CategoryProductForm({ onSubmit, submitting = false, categories =
           { slug: CATEGORY_SLUGS.EYEWEAR, name: 'Eyewear' },
           { slug: CATEGORY_SLUGS.FASHION, name: 'Fashion' },
           { slug: CATEGORY_SLUGS.MOVIES, name: 'Movies' },
+          { slug: CATEGORY_SLUGS.OTHERS, name: 'Others' },
         ];
 
   const [categorySlug, setCategorySlug] = useState(CATEGORY_SLUGS.EYEWEAR);

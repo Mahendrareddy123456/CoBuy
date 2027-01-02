@@ -36,6 +36,14 @@ const DEFAULT_CATEGORIES = [
     fulfillmentMode: FULFILLMENT_MODES.DIGITAL_TICKET,
     isPrimary: true,
   },
+  {
+    slug: CATEGORY_SLUGS.OTHERS,
+    name: 'Others',
+    description: 'General group-buying splits across dining, electronics, travel, subscriptions, and more.',
+    subcategories: ['Dining', 'Electronics', 'Travel', 'Subscriptions', 'Events'],
+    fulfillmentMode: FULFILLMENT_MODES.SHIPPING,
+    isPrimary: true,
+  },
 ];
 
 const FUTURE_CATEGORIES = [

@@ -46,6 +46,7 @@ describe('HomePage', () => {
     expect(screen.getByRole('tab', { name: 'Eyewear' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Fashion' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Movies' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Others' })).toBeInTheDocument();
 
     expect(await screen.findByText('No active splits published yet')).toBeInTheDocument();
   });

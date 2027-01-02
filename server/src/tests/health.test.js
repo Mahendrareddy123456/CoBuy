@@ -22,7 +22,7 @@ describe('Phase 1 API endpoints', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data.stats.livePoolCount).toBe(0);
     expect(res.body.data.stats.verifiedSavingsPaise).toBe(0);
-    expect(res.body.data.categories.map((c) => c.slug)).toEqual(['eyewear', 'fashion', 'movies']);
+    expect(res.body.data.categories.map((c) => c.slug)).toEqual(['eyewear', 'fashion', 'movies', 'others']);
   });
 
   test('POST /api/v1/meta/pricing/preview calculates exact proportional breakdown', async () => {

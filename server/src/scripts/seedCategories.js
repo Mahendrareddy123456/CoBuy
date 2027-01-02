@@ -36,6 +36,17 @@ const PRIMARY_SEED = [
     displayOrder: 3,
     isActive: true,
   },
+  {
+    slug: CATEGORY_SLUGS.OTHERS,
+    name: 'Others',
+    description: 'General group-buying splits across dining, electronics, travel, subscriptions, and more.',
+    icon: 'tag',
+    subcategories: ['Dining', 'Electronics', 'Travel', 'Subscriptions', 'Events'],
+    fulfillmentMode: FULFILLMENT_MODES.SHIPPING,
+    attributeSchemaKey: 'others',
+    displayOrder: 4,
+    isActive: true,
+  },
 ];
 
 async function seedCategories() {

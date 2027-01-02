@@ -13,6 +13,7 @@ import {
   Glasses,
   Shirt,
   Film,
+  Tag,
   Database,
 } from 'lucide-react';
 import { formatINR, CATEGORY_SLUGS, USER_ROLES } from '@cobuy/shared';
@@ -30,6 +31,7 @@ const CATEGORY_ICONS = {
   [CATEGORY_SLUGS.EYEWEAR]: Glasses,
   [CATEGORY_SLUGS.FASHION]: Shirt,
   [CATEGORY_SLUGS.MOVIES]: Film,
+  [CATEGORY_SLUGS.OTHERS]: Tag,
 };
 
 export function HomePage() {
@@ -255,7 +257,7 @@ export function HomePage() {
             </p>
           </div>
 
-          <div className="grid gap-6 md:grid-cols-3">
+          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
             {PRIMARY_CATEGORY_CARDS.map((cat) => {
               const Icon = CATEGORY_ICONS[cat.slug];
               return (

@@ -17,6 +17,11 @@ const CATEGORY_MAP = {
     Icon: Film,
     className: 'bg-sky-50 text-sky-700 ring-sky-200',
   },
+  [CATEGORY_SLUGS.OTHERS]: {
+    label: 'Others',
+    Icon: Tag,
+    className: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
+  },
 };
 
 export function CategoryBadge({ slug, labelOverride }) {

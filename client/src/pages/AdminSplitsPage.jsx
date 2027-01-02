@@ -155,7 +155,7 @@ export function AdminSplitsPage() {
                 <tr key={pool._id} className="hover:bg-slate-50/70">
                   <td className="px-4 py-3">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <CategoryBadge category={pool.categorySlug} />
+                      <CategoryBadge slug={pool.categorySlug} />
                       <span className="font-mono text-[11px] text-slate-500">{pool.shareCode}</span>
                     </div>
                     <p className="mt-1 font-semibold text-slate-900">{pool.title}</p>
