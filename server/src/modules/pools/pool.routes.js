@@ -6,6 +6,7 @@ import {
   createPool,
   createRequirementPool,
   deleteOwnPool,
+  getPoolCancellationEligibility,
   getPoolDetail,
   joinPool,
   leaveMatch,
@@ -30,6 +31,7 @@ router.post('/:id/join', requireAuth, requireRoles(USER_ROLES.CUSTOMER), joinPoo
 router.post('/:id/lock', requireAuth, requireRoles(USER_ROLES.CUSTOMER), lockPool);
 router.post('/:id/leave-match', requireAuth, requireRoles(USER_ROLES.CUSTOMER), leaveMatch);
 router.post('/:id/leave', requireAuth, requireRoles(USER_ROLES.CUSTOMER), leavePool);
+router.get('/:id/cancellation-eligibility', requireAuth, getPoolCancellationEligibility);
 router.post('/:id/cancel', requireAuth, cancelPool);
 router.delete('/:id', requireAuth, requireRoles(USER_ROLES.CUSTOMER), deleteOwnPool);
 

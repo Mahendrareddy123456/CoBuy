@@ -7,6 +7,11 @@ const refundSchema = new mongoose.Schema(
     poolId: { type: mongoose.Schema.Types.ObjectId, ref: 'Pool', required: true, index: true },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     orderItemId: { type: mongoose.Schema.Types.ObjectId, ref: 'OrderItem', default: null },
+    cancellationRequestId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'CancellationRequest',
+      default: null,
+    },
     razorpayRefundId: { type: String, sparse: true, unique: true },
     amountPaise: {
       type: Number,
@@ -17,6 +22,15 @@ const refundSchema = new mongoose.Schema(
         message: 'amountPaise must be an integer in paise',
       },
     },
+    nonRefundableFeePaise: {
+      type: Number,
+      default: 0,
+      min: 0,
+      validate: {
+        validator: Number.isSafeInteger,
+        message: 'nonRefundableFeePaise must be an integer in paise',
+      },
+    },
     reason: { type: String, required: true, trim: true },
     status: {
       type: String,
@@ -24,6 +38,11 @@ const refundSchema = new mongoose.Schema(
       default: REFUND_STATUSES.REQUESTED,
       index: true,
     },
+    failureReason: { type: String, trim: true, default: '' },
+    retryCount: { type: Number, default: 0, min: 0 },
+    lastAttemptAt: { type: Date, default: null },
+    webhookVerified: { type: Boolean, default: false },
+    idempotencyKey: { type: String, sparse: true, unique: true },
     processedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     processedAt: { type: Date, default: null },
   },

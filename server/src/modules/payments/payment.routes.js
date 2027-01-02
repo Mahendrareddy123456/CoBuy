@@ -8,6 +8,7 @@ import {
   processRefund,
   reconcilePayments,
   requestRefund,
+  retryRefund,
   verifyPayment,
 } from './payment.controller.js';
 
@@ -28,6 +29,12 @@ router.patch(
   requireAuth,
   requireRoles(USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN),
   processRefund
+);
+router.post(
+  '/refunds/:refundId/retry',
+  requireAuth,
+  requireRoles(USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN),
+  retryRefund
 );
 router.post(
   '/admin/reconcile',

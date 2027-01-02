@@ -2,10 +2,14 @@ import { Router } from 'express';
 import { USER_ROLES } from '@cobuy/shared';
 import { requireAuth, requireRoles } from '../../middleware/auth.js';
 import {
+  cancelOrder,
   cancelOrderItem,
   createOrderFromPool,
+  getOrderCancellationEligibility,
   getOrderDetail,
+  getOrderItemCancellationEligibility,
   listAdminOrders,
+  listMyCancellations,
   listMyOrders,
   recordRetailerConfirmation,
   updateShippingFulfillment,
@@ -16,7 +20,11 @@ const router = Router();
 
 // Authenticated customer order & ticket tracking
 router.get('/my', requireAuth, listMyOrders);
+router.get('/cancellations/my', requireAuth, listMyCancellations);
+router.get('/items/:itemId/cancellation-eligibility', requireAuth, getOrderItemCancellationEligibility);
 router.patch('/items/:itemId/cancel', requireAuth, cancelOrderItem);
+router.get('/:id/cancellation-eligibility', requireAuth, getOrderCancellationEligibility);
+router.post('/:id/cancel', requireAuth, cancelOrder);
 
 // Admin & Super Admin centralized fulfillment operations
 router.get(

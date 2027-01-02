@@ -200,3 +200,44 @@ Because no `server/.env`, `client/.env`, MongoDB Atlas URI, Razorpay test keys, 
 - Live Razorpay test-mode capture, duplicate webhook replay, amount mismatch, and sequential partial refund evidence.
 - Live Vercel ↔ Render cross-origin cookie persistence & rejected CORS verification (especially Safari/Chrome).
 - Retailer order placement & movie ticket issuance remain `ADMIN_MANUAL`.
+
+---
+
+## Complete Cancellation & Refund System (Added 2027-01-02)
+
+### Implemented Capabilities
+- **Shared Enums** (`shared/src/constants.js`): `CANCELLATION_TARGET_TYPES`, `CANCELLATION_STATUSES`, `CANCELLATION_REASONS`.
+- **Database Models**:
+  - `server/src/models/CancellationRequest.js` (immutable pricing snapshot in integer paise, manual review flags, retailer verification fields, sparse unique `idempotencyKey`, audit fields).
+  - `server/src/models/Refund.js` extended with `cancellationRequestId`, `nonRefundableFeePaise`, `failureReason`, `retryCount`, `lastAttemptAt`, `webhookVerified`, and `idempotencyKey`.
+- **Centralized Policy & Refund Engine** (`server/src/services/cancellation.service.js`):
+  - `calculateRefundBreakdown`: exact integer-paise calculation clamping non-refundable fees and remaining captured balance (discounts, taxes, shipping, platform fees).
+  - `evaluatePoolCancellationEligibility`: `OPEN`/`FULL` allowed; `LOCKED` blocked for customers (`409 POOL_LOCKED_CANCELLATION_BLOCKED`); `AWAITING_PAYMENT` cancels pending attempts or routes captured payments to manual review; `CONFIRMED`/`IN_FULFILLMENT` require controlled cancellation; `COMPLETED`/`CANCELLED`/`EXPIRED` blocked.
+  - `evaluateOrderItemCancellationEligibility` & `evaluateOrderCancellationEligibility`: `SHIPPED`/`OUT_FOR_DELIVERY` blocked (`409 ITEM_SHIPPED_NOT_CANCELLABLE`); `DELIVERED` routed to return policy (`409 USE_RETURN_POLICY`); `TICKET_ISSUED` requires manual review under cinema/provider policy; `RETAILER_CONFIRMED`/`PROCESSING`/`PACKED` require retailer cancellation verification before approval/refund.
+- **API Endpoints (extended existing routers without duplicates)**:
+  - `GET /api/v1/pools/:id/cancellation-eligibility`
+  - `POST /api/v1/pools/:id/cancel` (enforces lifecycle rules, cancels uncaptured pending payments, releases `InventoryReservation`, routes paid/confirmed splits to `202` `CancellationRequest`)
+  - `POST /api/v1/pools/:id/leave-match` & `POST /api/v1/pools/:id/leave` & `DELETE /api/v1/pools/:id`
+  - `GET /api/v1/orders/cancellations/my`
+  - `GET /api/v1/orders/items/:itemId/cancellation-eligibility`
+  - `PATCH /api/v1/orders/items/:itemId/cancel` (idempotent, `200` direct cancel or `202` manual review)
+  - `GET /api/v1/orders/:id/cancellation-eligibility`
+  - `POST /api/v1/orders/:id/cancel` (full order cancellation when all active owned items are eligible)
+  - `POST /api/v1/payments/webhook` (extended with HMAC-verified, idempotent `refund.created`, `refund.processed`, `refund.failed` + amount mismatch rejection)
+  - `POST /api/v1/payments/refunds/:refundId/retry` (safe retry for `FAILED` refunds)
+  - `GET /api/v1/admin/cancellations` & `PATCH /api/v1/admin/cancellations/:id/review` (enforces `retailerCancellationVerified` + `retailerCancellationRef` when required; creates `REQUESTED` refund, never marks `COMPLETED` without Razorpay confirmation)
+- **Notifications**: `CANCELLATION_REQUESTED`, `CANCELLATION_APPROVED`, `CANCELLATION_REJECTED`, `POOL_CANCELLED`, `ORDER_CANCELLED`, `REFUND_INITIATED`, `REFUND_COMPLETED`, `REFUND_FAILED`.
+- **Frontend UI**:
+  - `client/src/components/cancellation/CancellationModal.jsx` (reason selector, refund preview in INR with non-refundable fee breakdown, policy notice).
+  - `client/src/pages/OrdersPage.jsx` (`Cancel Item`, `Cancel Order`, disabled/policy messaging for `SHIPPED`/`DELIVERED`, cancellation & refund history).
+  - `client/src/pages/AdminRefundsPage.jsx` (cancellation review queue with mandatory retailer verification checkbox/ref, failed refund `Retry Refund` button).
+
+### Verification Results (Automated)
+- `npm run test:server`: **20/20 suites passed (76/76 tests)** (including `cancellation_system.test.js` and updated `phase13_staging.test.js`).
+- `npm run test:client`: **11/11 files passed (19/19 tests)** (including `OrdersCancellation.test.jsx` and `SplitCancelModal.test.jsx`).
+- `npm run lint --workspace=server`: **Passed** (`node --check src/server.js src/app.js`).
+- `npm run build`: **Passed** (`dist/assets/index-IpCEGR_u.js`, `532.27 kB`, gzip `149.06 kB`).
+
+### Outstanding External Blockers (Not Claimed as Live-Verified)
+- Live Razorpay test-mode keys & refund webhook (`refund.created` / `refund.processed` / `refund.failed`) are not yet configured on Render (`razorpay.configured: false`).
+- Retailer order/ticket cancellation verification remains `ADMIN_MANUAL` until authorized retailer APIs are integrated.

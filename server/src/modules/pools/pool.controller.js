@@ -1,25 +1,36 @@
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import {
+  CANCELLATION_REASONS,
+  CANCELLATION_STATUSES,
+  CANCELLATION_TARGET_TYPES,
   CATEGORY_SLUGS,
   formatINR,
   OFFER_VERIFICATION_STATUSES,
   PARTICIPANT_STATUSES,
+  PAYMENT_STATUSES,
   POOL_STATUSES,
   POOL_TRANSITIONS,
   USER_ROLES,
 } from '@cobuy/shared';
 import {
+  CancellationRequest,
   Category,
   InventoryReservation,
   Offer,
+  Payment,
   Pool,
   PoolEvent,
   PoolMessage,
   PoolParticipant,
   Product,
+  Refund,
   User,
 } from '../../models/index.js';
+import {
+  ACTIVE_REFUND_STATUSES,
+  evaluatePoolCancellationEligibility,
+} from '../../services/cancellation.service.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { runInTransaction, withSession } from '../../utils/transaction.js';
@@ -938,6 +949,48 @@ export const lockPool = asyncHandler(async (req, res) => {
   });
 });
 
+export const getPoolCancellationEligibility = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw ApiError.badRequest('Invalid pool id', null, 'INVALID_ID');
+  }
+
+  const pool = await Pool.findById(id).lean();
+  if (!pool) throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
+
+  const participant = await PoolParticipant.findOne({
+    poolId: pool._id,
+    userId: req.user._id,
+  }).lean();
+
+  const payment = participant
+    ? await Payment.findOne({
+        poolId: pool._id,
+        participantId: participant._id,
+      }).lean()
+    : null;
+
+  let alreadyRefundedPaise = 0;
+  if (payment) {
+    const priorRefunds = await Refund.find({
+      paymentId: payment._id,
+      status: { $in: ACTIVE_REFUND_STATUSES },
+    }).lean();
+    alreadyRefundedPaise = (priorRefunds || []).reduce((sum, r) => sum + (r.amountPaise || 0), 0);
+  }
+
+  const eligibility = evaluatePoolCancellationEligibility({
+    pool,
+    participant,
+    userRole: req.user.role,
+    userId: req.user._id,
+    payment,
+    alreadyRefundedPaise,
+  });
+
+  res.status(200).json({ success: true, data: { eligibility } });
+});
+
 export const cancelPool = asyncHandler(async (req, res) => {
   const { id } = req.params;
   if (!mongoose.isValidObjectId(id)) {
@@ -950,9 +1003,104 @@ export const cancelPool = asyncHandler(async (req, res) => {
   }
 
   const isAdmin = [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(req.user.role);
-  const isCreator = String(pool.creatorId) === String(req.user._id);
-  if (!isCreator && !isAdmin) {
-    throw ApiError.forbidden('Only the pool creator or an admin can cancel this pool');
+  const participant = await PoolParticipant.findOne({ poolId: pool._id, userId: req.user._id });
+  const payment = participant
+    ? await Payment.findOne({ poolId: pool._id, participantId: participant._id })
+    : null;
+
+  let alreadyRefundedPaise = 0;
+  if (payment) {
+    const priorRefunds = await Refund.find({
+      paymentId: payment._id,
+      status: { $in: ACTIVE_REFUND_STATUSES },
+    }).lean();
+    alreadyRefundedPaise = (priorRefunds || []).reduce((sum, r) => sum + (r.amountPaise || 0), 0);
+  }
+
+  const eligibility = evaluatePoolCancellationEligibility({
+    pool,
+    participant,
+    userRole: req.user.role,
+    userId: req.user._id,
+    payment,
+    alreadyRefundedPaise,
+  });
+
+  if (!eligibility.allowed) {
+    const status = eligibility.code === 'NOT_AUTHORIZED' ? 403 : 409;
+    throw new ApiError(status, eligibility.message, { code: eligibility.code });
+  }
+
+  const reasonCode =
+    req.body?.reasonCode && Object.values(CANCELLATION_REASONS).includes(req.body.reasonCode)
+      ? req.body.reasonCode
+      : CANCELLATION_REASONS.OTHER;
+  const reason = String(req.body?.reason || 'Pool cancelled').trim().slice(0, 500) || 'Pool cancelled';
+
+  // Paid awaiting-payment, confirmed, or in-fulfillment customer cancellations require manual review
+  if (eligibility.requiresManualReview) {
+    const existingPending = await CancellationRequest.findOne({
+      targetType: CANCELLATION_TARGET_TYPES.POOL,
+      targetId: pool._id,
+      requestedBy: req.user._id,
+      status: CANCELLATION_STATUSES.PENDING_REVIEW,
+    });
+    if (existingPending) {
+      return res.status(200).json({
+        success: true,
+        idempotentReplay: true,
+        data: { cancellationRequest: existingPending, pool },
+      });
+    }
+
+    const cancellationRequest = await CancellationRequest.create({
+      targetType: CANCELLATION_TARGET_TYPES.POOL,
+      targetId: pool._id,
+      poolId: pool._id,
+      participantId: participant?._id || null,
+      paymentId: payment?._id || null,
+      requestedBy: req.user._id,
+      requestedByRole: req.user.role,
+      reasonCode,
+      reason,
+      status: CANCELLATION_STATUSES.PENDING_REVIEW,
+      requiresManualReview: true,
+      retailerCancellationRequired: eligibility.retailerVerificationRequired,
+      pricingSnapshot: {
+        paidPaise: eligibility.refundPreview?.paidPaise || 0,
+        discountPaise: eligibility.refundPreview?.discountPaise || 0,
+        taxPaise: eligibility.refundPreview?.taxPaise || 0,
+        shippingPaise: eligibility.refundPreview?.shippingPaise || 0,
+        platformFeePaise: eligibility.refundPreview?.platformFeePaise || 0,
+        nonRefundableFeePaise: eligibility.refundPreview?.nonRefundableFeePaise || 0,
+        refundablePaise: eligibility.refundPreview?.refundablePaise || 0,
+      },
+    });
+
+    await recordAuditLog({
+      req,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      action: 'POOL_CANCELLATION_REQUESTED',
+      entityType: 'Pool',
+      entityId: pool._id,
+      metadata: { reasonCode, reason, cancellationRequestId: String(cancellationRequest._id) },
+    });
+
+    await notifyUsers({
+      userIds: [req.user._id],
+      type: 'CANCELLATION_REQUESTED',
+      title: `Cancellation requested: ${pool.title}`,
+      message: eligibility.message,
+      ctaLabel: 'View My Splits',
+      ctaPath: '/my-splits',
+      data: { poolId: String(pool._id), cancellationRequestId: String(cancellationRequest._id) },
+    });
+
+    return res.status(202).json({
+      success: true,
+      data: { cancellationRequest, pool, requiresManualReview: true },
+    });
   }
 
   assertValidTransition(pool.status, POOL_STATUSES.CANCELLED);
@@ -966,12 +1114,33 @@ export const cancelPool = asyncHandler(async (req, res) => {
     { $set: { status: 'RELEASED' } }
   );
 
+  // Cancel any uncaptured pending payment attempts safely
+  if (typeof Payment.updateMany === 'function') {
+    await Payment.updateMany(
+      { poolId: pool._id, status: { $in: [PAYMENT_STATUSES.CREATED, PAYMENT_STATUSES.AUTHORIZED] } },
+      { $set: { status: PAYMENT_STATUSES.FAILED, failureReason: 'POOL_CANCELLED' } }
+    ).catch(() => {});
+  }
+
   await PoolEvent.create({
     poolId: pool._id,
     eventType: 'POOL_CANCELLED',
     actorId: req.user._id,
     fromStatus: prevStatus,
     toStatus: POOL_STATUSES.CANCELLED,
+    metadata: { reasonCode, reason },
+  });
+
+  await recordAuditLog({
+    req,
+    actorId: req.user._id,
+    actorRole: req.user.role,
+    action: isAdmin ? 'ADMIN_POOL_CANCELLED' : 'POOL_CANCELLED',
+    entityType: 'Pool',
+    entityId: pool._id,
+    beforeState: { status: prevStatus },
+    afterState: { status: POOL_STATUSES.CANCELLED },
+    metadata: { reasonCode, reason },
   });
 
   emitToPool(String(pool._id), SOCKET_EVENTS.POOL_CANCELLED, {

@@ -22,6 +22,8 @@ const {
   Fulfillment,
   Payment,
   Refund,
+  CancellationRequest,
+  Notification,
   AuditLog,
 } = await import('../models/index.js');
 const { signAccessToken } = await import('../utils/tokens.js');
@@ -74,6 +76,16 @@ beforeAll(() => {
   jest.spyOn(User, 'findById').mockImplementation((id) =>
     queryable(users.find((u) => String(u._id) === String(id)) || null)
   );
+  jest.spyOn(User, 'find').mockImplementation((filter = {}) => {
+    const ids = filter._id?.$in?.map(String);
+    return queryable(users.filter((u) => !ids || ids.includes(String(u._id))));
+  });
+  jest.spyOn(Notification, 'create').mockImplementation(async (data) => data);
+  jest.spyOn(CancellationRequest, 'findOne').mockImplementation(() => queryable(null));
+  jest.spyOn(CancellationRequest, 'create').mockImplementation(async (data) => ({
+    _id: new mongoose.Types.ObjectId(),
+    ...data,
+  }));
   jest.spyOn(Category, 'findOne').mockImplementation((filter) =>
     queryable(categories.find((c) => c.slug === filter.slug && c.isActive) || null)
   );
@@ -272,7 +284,7 @@ describe('Phase 13 Inventory Reservation Concurrency & Partial Item Cancellation
     const other = { _id: new mongoose.Types.ObjectId(), role: 'CUSTOMER', isActive: true };
     users = [owner, other];
 
-    const order = makeDoc(orders, { status: 'RETAILER_CONFIRMED' });
+    const order = makeDoc(orders, { status: 'PENDING_ADMIN_FULFILLMENT' });
     orders = [order];
 
     const p1 = makeDoc(participants, { userId: owner._id, status: 'CONFIRMED' });
@@ -355,6 +367,6 @@ describe('Phase 13 Inventory Reservation Concurrency & Partial Item Cancellation
       .set('Authorization', `Bearer ${signAccessToken(owner)}`)
       .send({ reason: 'Too late' });
     expect(res.status).toBe(409);
-    expect(res.body.error.code).toBe('ITEM_NOT_CANCELLABLE');
+    expect(res.body.error.code).toBe('ITEM_SHIPPED_NOT_CANCELLABLE');
   });
 });

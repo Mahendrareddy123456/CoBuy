@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { FULFILLMENT_STATUSES } from '@cobuy/shared';
+import { CANCELLATION_REASONS, FULFILLMENT_STATUSES } from '@cobuy/shared';
 
 export const retailerConfirmationSchema = z.object({
   externalRetailerOrderRef: z.string().trim().min(2, 'Retailer order reference is required').max(120),
@@ -7,7 +7,15 @@ export const retailerConfirmationSchema = z.object({
 });
 
 export const cancelOrderItemSchema = z.object({
+  reasonCode: z.enum(Object.values(CANCELLATION_REASONS)).optional().default(CANCELLATION_REASONS.OTHER),
   reason: z.string().trim().min(3, 'Cancellation reason is required').max(400),
+  idempotencyKey: z.string().trim().min(6).max(120).optional(),
+});
+
+export const cancelOrderSchema = z.object({
+  reasonCode: z.enum(Object.values(CANCELLATION_REASONS)).optional().default(CANCELLATION_REASONS.OTHER),
+  reason: z.string().trim().min(3, 'Cancellation reason is required').max(400),
+  idempotencyKey: z.string().trim().min(6).max(120).optional(),
 });
 
 export const updateShippingSchema = z.object({

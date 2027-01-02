@@ -5,11 +5,13 @@ import {
   createComplaint,
   deleteAdminPool,
   getAdminOverview,
+  listAdminCancellations,
   listAdminPools,
   listAdminRefunds,
   listComplaints,
   listUsers,
   resolveComplaint,
+  reviewCancellationRequest,
   setOfferHolderVerification,
   updateUserRole,
 } from './admin.controller.js';
@@ -67,6 +69,18 @@ router.get(
   requireAuth,
   requireRoles(USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN),
   listAdminRefunds
+);
+router.get(
+  '/cancellations',
+  requireAuth,
+  requireRoles(USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN),
+  listAdminCancellations
+);
+router.patch(
+  '/cancellations/:id/review',
+  requireAuth,
+  requireRoles(USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN),
+  reviewCancellationRequest
 );
 
 // Super Admin ONLY: role & permission assignment

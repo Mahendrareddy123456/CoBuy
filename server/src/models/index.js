@@ -14,6 +14,7 @@ export { OrderItem } from './OrderItem.js';
 export { Fulfillment } from './Fulfillment.js';
 export { Payment } from './Payment.js';
 export { Refund } from './Refund.js';
+export { CancellationRequest } from './CancellationRequest.js';
 export { Notification } from './Notification.js';
 export { Review } from './Review.js';
 export { Complaint } from './Complaint.js';

@@ -8,6 +8,7 @@ import {
   USER_ROLES,
 } from '@cobuy/shared';
 import {
+  CancellationRequest,
   Payment,
   Pool,
   PoolEvent,
@@ -305,6 +306,137 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 /**
  * Razorpay webhook handler verifying X-Razorpay-Signature against raw request bytes.
  */
+async function reconcilePaymentRefundStatus(payment) {
+  const completedRefunds = await Refund.find({
+    paymentId: payment._id,
+    status: { $in: [REFUND_STATUSES.COMPLETED] },
+  }).lean();
+  const totalRefundedPaise = (completedRefunds || []).reduce((sum, r) => sum + (r.amountPaise || 0), 0);
+
+  if (totalRefundedPaise > 0) {
+    payment.status =
+      totalRefundedPaise >= payment.amountPaise
+        ? PAYMENT_STATUSES.REFUNDED
+        : PAYMENT_STATUSES.PARTIALLY_REFUNDED;
+    await payment.save();
+  }
+  return totalRefundedPaise;
+}
+
+async function executeRazorpayRefund({ req, refund, payment }) {
+  const rzp = getRazorpayClient();
+  if (!rzp) {
+    return {
+      notConfigured: true,
+      refund,
+      payment,
+    };
+  }
+
+  refund.retryCount = (refund.retryCount || 0) + 1;
+  refund.lastAttemptAt = new Date();
+
+  let rzpRefund;
+  try {
+    rzpRefund = await rzp.payments.refund(payment.razorpayPaymentId, {
+      amount: refund.amountPaise,
+      notes: { refundId: String(refund._id), reason: refund.reason },
+    });
+  } catch (err) {
+    refund.status = REFUND_STATUSES.FAILED;
+    refund.failureReason = String(err?.error?.description || err?.message || 'RAZORPAY_REFUND_FAILED').slice(0, 400);
+    await refund.save();
+
+    await recordAuditLog({
+      req,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      action: 'REFUND_FAILED',
+      entityType: 'Refund',
+      entityId: refund._id,
+      metadata: { failureReason: refund.failureReason, retryCount: refund.retryCount },
+    });
+
+    await notifyUsers({
+      userIds: [refund.userId],
+      type: 'REFUND_FAILED',
+      title: 'Refund attempt failed',
+      message: `Your refund of ${formatINR(refund.amountPaise, { showPaise: true })} could not be completed yet. Our team can safely retry it.`,
+      ctaLabel: 'View Payments & Refunds',
+      ctaPath: '/payments',
+      data: { refundId: String(refund._id) },
+    });
+
+    return { failed: true, error: refund.failureReason, refund, payment };
+  }
+
+  refund.razorpayRefundId = rzpRefund.id;
+  refund.failureReason = '';
+  refund.processedBy = req.user._id;
+  refund.processedAt = new Date();
+
+  if (rzpRefund.status === 'failed') {
+    refund.status = REFUND_STATUSES.FAILED;
+    refund.failureReason = String(rzpRefund.error_description || 'PROVIDER_REFUND_FAILED').slice(0, 400);
+  } else if (rzpRefund.status === 'pending' || !rzpRefund.status) {
+    // Stay honest: do not mark COMPLETED until Razorpay confirms processed status (or webhook arrives).
+    refund.status = rzpRefund.status === 'pending' ? REFUND_STATUSES.PROCESSING : REFUND_STATUSES.COMPLETED;
+  } else {
+    refund.status = REFUND_STATUSES.COMPLETED;
+  }
+  await refund.save();
+
+  if (refund.status === REFUND_STATUSES.COMPLETED) {
+    await reconcilePaymentRefundStatus(payment);
+    if (refund.cancellationRequestId && typeof CancellationRequest.findById === 'function') {
+      const cReq = await CancellationRequest.findById(refund.cancellationRequestId);
+      if (cReq) {
+        cReq.status = 'COMPLETED';
+        await cReq.save();
+      }
+    }
+    await recordAuditLog({
+      req,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      action: 'REFUND_COMPLETED',
+      entityType: 'Refund',
+      entityId: refund._id,
+      afterState: { status: refund.status, razorpayRefundId: refund.razorpayRefundId },
+    });
+    await notifyUsers({
+      userIds: [refund.userId],
+      type: 'REFUND_COMPLETED',
+      title: 'Refund completed',
+      message: `Your refund of ${formatINR(refund.amountPaise, { showPaise: true })} has been confirmed by Razorpay.`,
+      ctaLabel: 'View Payments & Refunds',
+      ctaPath: '/payments',
+      data: { refundId: String(refund._id), razorpayRefundId: refund.razorpayRefundId },
+    });
+  } else if (refund.status === REFUND_STATUSES.PROCESSING) {
+    await recordAuditLog({
+      req,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      action: 'REFUND_INITIATED',
+      entityType: 'Refund',
+      entityId: refund._id,
+      afterState: { status: refund.status, razorpayRefundId: refund.razorpayRefundId },
+    });
+    await notifyUsers({
+      userIds: [refund.userId],
+      type: 'REFUND_INITIATED',
+      title: 'Refund initiated',
+      message: `Your refund of ${formatINR(refund.amountPaise, { showPaise: true })} has been initiated with Razorpay and is currently processing.`,
+      ctaLabel: 'View Payments & Refunds',
+      ctaPath: '/payments',
+      data: { refundId: String(refund._id), razorpayRefundId: refund.razorpayRefundId },
+    });
+  }
+
+  return { failed: refund.status === REFUND_STATUSES.FAILED, refund, payment };
+}
+
 export const handleWebhook = asyncHandler(async (req, res) => {
   const signature = req.headers['x-razorpay-signature'];
   const valid = verifyWebhookSignature({
@@ -318,6 +450,7 @@ export const handleWebhook = asyncHandler(async (req, res) => {
 
   const event = req.body?.event;
   const entity = req.body?.payload?.payment?.entity;
+  const refundEntity = req.body?.payload?.refund?.entity;
 
   if (entity?.order_id) {
     const payment = await Payment.findOne({ razorpayOrderId: entity.order_id });
@@ -373,6 +506,88 @@ export const handleWebhook = asyncHandler(async (req, res) => {
           payment.webhookVerified = true;
           await payment.save();
         }
+      }
+    }
+  }
+
+  // Handle Razorpay refund webhooks idempotently
+  if (refundEntity?.id && ['refund.created', 'refund.processed', 'refund.failed'].includes(event)) {
+    const refund =
+      (await Refund.findOne({ razorpayRefundId: refundEntity.id })) ||
+      (refundEntity.notes?.refundId && mongoose.isValidObjectId(refundEntity.notes.refundId)
+        ? await Refund.findById(refundEntity.notes.refundId)
+        : null);
+
+    if (refund) {
+      refund.razorpayRefundId = refund.razorpayRefundId || refundEntity.id;
+      refund.webhookVerified = true;
+
+      if (event === 'refund.created' && refund.status !== REFUND_STATUSES.COMPLETED) {
+        if (refund.status !== REFUND_STATUSES.PROCESSING) {
+          refund.status = REFUND_STATUSES.PROCESSING;
+          await refund.save();
+          await notifyUsers({
+            userIds: [refund.userId],
+            type: 'REFUND_INITIATED',
+            title: 'Refund initiated',
+            message: `Your refund of ${formatINR(refund.amountPaise, { showPaise: true })} is processing via Razorpay.`,
+            ctaLabel: 'View Payments & Refunds',
+            ctaPath: '/payments',
+            data: { refundId: String(refund._id), razorpayRefundId: refund.razorpayRefundId },
+          });
+        }
+      } else if (event === 'refund.processed' && refund.status !== REFUND_STATUSES.COMPLETED) {
+        // Validate amount matches DB refund amount to prevent tampering
+        const webhookAmt = refundEntity.amount !== undefined ? Number(refundEntity.amount) : null;
+        if (webhookAmt !== null && (!Number.isSafeInteger(webhookAmt) || webhookAmt !== refund.amountPaise)) {
+          throw ApiError.badRequest('Webhook refund amount mismatch', null, 'WEBHOOK_AMOUNT_MISMATCH');
+        }
+        refund.status = REFUND_STATUSES.COMPLETED;
+        refund.failureReason = '';
+        await refund.save();
+
+        const payment = await Payment.findById(refund.paymentId);
+        if (payment) await reconcilePaymentRefundStatus(payment);
+
+        await recordAuditLog({
+          req,
+          actorId: refund.userId,
+          action: 'REFUND_WEBHOOK_COMPLETED',
+          entityType: 'Refund',
+          entityId: refund._id,
+          afterState: { status: refund.status, razorpayRefundId: refund.razorpayRefundId },
+        });
+        await notifyUsers({
+          userIds: [refund.userId],
+          type: 'REFUND_COMPLETED',
+          title: 'Refund completed',
+          message: `Your refund of ${formatINR(refund.amountPaise, { showPaise: true })} is complete.`,
+          ctaLabel: 'View Payments & Refunds',
+          ctaPath: '/payments',
+          data: { refundId: String(refund._id), razorpayRefundId: refund.razorpayRefundId },
+        });
+      } else if (event === 'refund.failed' && refund.status !== REFUND_STATUSES.COMPLETED) {
+        refund.status = REFUND_STATUSES.FAILED;
+        refund.failureReason = String(refundEntity.error_description || 'WEBHOOK_REFUND_FAILED').slice(0, 400);
+        await refund.save();
+
+        await recordAuditLog({
+          req,
+          actorId: refund.userId,
+          action: 'REFUND_WEBHOOK_FAILED',
+          entityType: 'Refund',
+          entityId: refund._id,
+          metadata: { failureReason: refund.failureReason },
+        });
+        await notifyUsers({
+          userIds: [refund.userId],
+          type: 'REFUND_FAILED',
+          title: 'Refund failed',
+          message: `Your refund of ${formatINR(refund.amountPaise, { showPaise: true })} failed and requires retry.`,
+          ctaLabel: 'View Payments & Refunds',
+          ctaPath: '/payments',
+          data: { refundId: String(refund._id) },
+        });
       }
     }
   }
@@ -461,7 +676,7 @@ export const processRefund = asyncHandler(async (req, res) => {
   if (!refund) {
     throw ApiError.notFound('Refund not found', 'REFUND_NOT_FOUND');
   }
-  if (refund.status !== REFUND_STATUSES.REQUESTED) {
+  if (![REFUND_STATUSES.REQUESTED, REFUND_STATUSES.APPROVED, REFUND_STATUSES.FAILED].includes(refund.status)) {
     throw ApiError.conflict(`Refund is already ${refund.status}`, 'REFUND_ALREADY_PROCESSED');
   }
 
@@ -481,6 +696,18 @@ export const processRefund = asyncHandler(async (req, res) => {
       metadata: { note: data.note },
     });
 
+    await notifyUsers({
+      userIds: [refund.userId],
+      type: 'CANCELLATION_REJECTED',
+      title: 'Refund request rejected',
+      message: data.note
+        ? `Your refund request of ${formatINR(refund.amountPaise, { showPaise: true })} was rejected: ${data.note}`
+        : `Your refund request of ${formatINR(refund.amountPaise, { showPaise: true })} was rejected.`,
+      ctaLabel: 'View Payments & Refunds',
+      ctaPath: '/payments',
+      data: { refundId: String(refund._id) },
+    });
+
     return res.status(200).json({ success: true, data: { refund } });
   }
 
@@ -489,8 +716,8 @@ export const processRefund = asyncHandler(async (req, res) => {
     throw ApiError.notFound('Associated payment not found', 'PAYMENT_NOT_FOUND');
   }
 
-  const rzp = getRazorpayClient();
-  if (!rzp) {
+  const exec = await executeRazorpayRefund({ req, refund, payment });
+  if (exec.notConfigured) {
     return res.status(503).json({
       success: false,
       error: {
@@ -499,42 +726,57 @@ export const processRefund = asyncHandler(async (req, res) => {
       },
     });
   }
+  if (exec.failed) {
+    return res.status(502).json({
+      success: false,
+      error: {
+        code: 'REFUND_PROVIDER_FAILED',
+        message: exec.error || 'Razorpay refund failed. You may retry safely.',
+      },
+      data: { refund: exec.refund },
+    });
+  }
 
-  const rzpRefund = await rzp.payments.refund(payment.razorpayPaymentId, {
-    amount: refund.amountPaise,
-    notes: { refundId: String(refund._id), reason: refund.reason },
-  });
+  return res.status(200).json({ success: true, data: { refund: exec.refund, payment: exec.payment } });
+});
 
-  refund.razorpayRefundId = rzpRefund.id;
-  refund.status = REFUND_STATUSES.COMPLETED;
-  refund.processedBy = req.user._id;
-  refund.processedAt = new Date();
-  await refund.save();
+export const retryRefund = asyncHandler(async (req, res) => {
+  const { refundId } = req.params;
+  if (!mongoose.isValidObjectId(refundId)) {
+    throw ApiError.badRequest('Invalid refund id', null, 'INVALID_ID');
+  }
 
-  // Compute cumulative completed refunds so sequential partial refunds transition to REFUNDED.
-  const completedRefunds = await Refund.find({
-    paymentId: payment._id,
-    status: { $in: [REFUND_STATUSES.COMPLETED] },
-  }).lean();
-  const totalRefundedPaise = completedRefunds.reduce((sum, r) => sum + r.amountPaise, 0);
+  const refund = await Refund.findById(refundId);
+  if (!refund) throw ApiError.notFound('Refund not found', 'REFUND_NOT_FOUND');
+  if (refund.status !== REFUND_STATUSES.FAILED) {
+    throw ApiError.conflict(`Only FAILED refunds can be retried (current: ${refund.status})`, 'REFUND_NOT_RETRYABLE');
+  }
 
-  payment.status =
-    totalRefundedPaise >= payment.amountPaise
-      ? PAYMENT_STATUSES.REFUNDED
-      : PAYMENT_STATUSES.PARTIALLY_REFUNDED;
-  await payment.save();
+  const payment = await Payment.findById(refund.paymentId);
+  if (!payment) throw ApiError.notFound('Associated payment not found', 'PAYMENT_NOT_FOUND');
 
-  await recordAuditLog({
-    req,
-    actorId: req.user._id,
-    actorRole: req.user.role,
-    action: 'REFUND_COMPLETED',
-    entityType: 'Refund',
-    entityId: refund._id,
-    afterState: { status: refund.status, razorpayRefundId: refund.razorpayRefundId },
-  });
+  const exec = await executeRazorpayRefund({ req, refund, payment });
+  if (exec.notConfigured) {
+    return res.status(503).json({
+      success: false,
+      error: {
+        code: 'RAZORPAY_NOT_CONFIGURED',
+        message: 'Configure Razorpay credentials to execute refunds.',
+      },
+    });
+  }
+  if (exec.failed) {
+    return res.status(502).json({
+      success: false,
+      error: {
+        code: 'REFUND_PROVIDER_FAILED',
+        message: exec.error || 'Razorpay refund retry failed.',
+      },
+      data: { refund: exec.refund },
+    });
+  }
 
-  return res.status(200).json({ success: true, data: { refund, payment } });
+  return res.status(200).json({ success: true, data: { refund: exec.refund, payment: exec.payment } });
 });
 
 export const reconcilePayments = asyncHandler(async (req, res) => {

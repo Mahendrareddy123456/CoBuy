@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import {
+  CANCELLATION_STATUSES,
+  CANCELLATION_TARGET_TYPES,
   CATEGORY_SLUGS,
   FULFILLMENT_MODES,
   FULFILLMENT_STATUSES,
@@ -12,6 +14,7 @@ import {
   USER_ROLES,
 } from '@cobuy/shared';
 import {
+  CancellationRequest,
   Fulfillment,
   Order,
   OrderItem,
@@ -28,9 +31,15 @@ import { runInTransaction, withSession } from '../../utils/transaction.js';
 import { recordAuditLog } from '../../services/audit.service.js';
 import { notifyUsers } from '../../services/notification.service.js';
 import { removePoolCascade } from '../../services/poolCleanup.service.js';
+import {
+  ACTIVE_REFUND_STATUSES,
+  evaluateOrderCancellationEligibility,
+  evaluateOrderItemCancellationEligibility,
+} from '../../services/cancellation.service.js';
 import { emitToPool, SOCKET_EVENTS } from '../../sockets/index.js';
 import {
   cancelOrderItemSchema,
+  cancelOrderSchema,
   retailerConfirmationSchema,
   updateShippingSchema,
   updateTicketSchema,
@@ -432,18 +441,117 @@ export const updateTicketFulfillment = asyncHandler(async (req, res) => {
   });
 });
 
-const NON_CANCELLABLE_STATUSES = [
-  FULFILLMENT_STATUSES.SHIPPED,
-  FULFILLMENT_STATUSES.OUT_FOR_DELIVERY,
-  FULFILLMENT_STATUSES.DELIVERED,
-  FULFILLMENT_STATUSES.TICKET_ISSUED,
-];
+/**
+ * Returns customer's cancellation history enriched with linked refund statuses.
+ */
+export const listMyCancellations = asyncHandler(async (req, res) => {
+  const requests = await CancellationRequest.find({ requestedBy: req.user._id })
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .lean();
+
+  const refundIds = requests.map((r) => r.refundId).filter(Boolean);
+  const refunds =
+    refundIds.length > 0 && typeof Refund.find === 'function'
+      ? await Refund.find({ _id: { $in: refundIds } }).lean()
+      : [];
+  const refundMap = new Map((refunds || []).map((r) => [String(r._id), r]));
+
+  const cancellations = requests.map((reqDoc) => ({
+    ...reqDoc,
+    refund: reqDoc.refundId ? refundMap.get(String(reqDoc.refundId)) || null : null,
+  }));
+
+  res.status(200).json({ success: true, data: { cancellations } });
+});
+
+export const getOrderItemCancellationEligibility = asyncHandler(async (req, res) => {
+  const { itemId } = req.params;
+  if (!mongoose.isValidObjectId(itemId)) {
+    throw ApiError.badRequest('Invalid order item id', null, 'INVALID_ID');
+  }
+
+  const item = await OrderItem.findById(itemId).lean();
+  if (!item) throw ApiError.notFound('Order item not found', 'ORDER_ITEM_NOT_FOUND');
+
+  const order = await Order.findById(item.orderId).lean();
+  const payment = await Payment.findOne({
+    participantId: item.participantId,
+    status: { $in: [PAYMENT_STATUSES.CAPTURED, PAYMENT_STATUSES.PARTIALLY_REFUNDED] },
+  }).lean();
+  const priorRefunds = payment
+    ? await Refund.find({ paymentId: payment._id, status: { $in: ACTIVE_REFUND_STATUSES } }).lean()
+    : [];
+  const alreadyRefundedPaise = (priorRefunds || []).reduce((sum, r) => sum + (r.amountPaise || 0), 0);
+
+  const eligibility = evaluateOrderItemCancellationEligibility({
+    item,
+    order,
+    payment,
+    alreadyRefundedPaise,
+    userRole: req.user.role,
+    userId: req.user._id,
+  });
+
+  if (!eligibility.allowed && eligibility.code === 'NOT_AUTHORIZED') {
+    throw ApiError.forbidden(eligibility.message);
+  }
+
+  res.status(200).json({ success: true, data: { eligibility } });
+});
+
+export const getOrderCancellationEligibility = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw ApiError.badRequest('Invalid order id', null, 'INVALID_ID');
+  }
+
+  const order = await Order.findById(id).lean();
+  if (!order) throw ApiError.notFound('Order not found', 'ORDER_NOT_FOUND');
+
+  const items = await OrderItem.find({ orderId: order._id }).lean();
+  const participantIds = [...new Set((items || []).map((i) => String(i.participantId)))];
+  const payments =
+    participantIds.length > 0 && typeof Payment.find === 'function'
+      ? await Payment.find({
+          participantId: { $in: participantIds },
+          status: { $in: [PAYMENT_STATUSES.CAPTURED, PAYMENT_STATUSES.PARTIALLY_REFUNDED] },
+        }).lean()
+      : [];
+
+  const paymentsByParticipant = new Map((payments || []).map((p) => [String(p.participantId), p]));
+  const paymentIds = (payments || []).map((p) => p._id);
+  const refunds =
+    paymentIds.length > 0
+      ? await Refund.find({ paymentId: { $in: paymentIds }, status: { $in: ACTIVE_REFUND_STATUSES } }).lean()
+      : [];
+
+  const refundedByPayment = new Map();
+  for (const r of refunds || []) {
+    const key = String(r.paymentId);
+    refundedByPayment.set(key, (refundedByPayment.get(key) || 0) + (r.amountPaise || 0));
+  }
+
+  const eligibility = evaluateOrderCancellationEligibility({
+    order,
+    items: items || [],
+    paymentsByParticipant,
+    refundedByPayment,
+    userRole: req.user.role,
+    userId: req.user._id,
+  });
+
+  if (!eligibility.allowed && eligibility.code === 'NOT_AUTHORIZED') {
+    throw ApiError.forbidden(eligibility.message);
+  }
+
+  res.status(200).json({ success: true, data: { eligibility } });
+});
 
 /**
- * Participant-specific partial order item cancellation.
- * Atomically cancels the owned OrderItem, Fulfillment, and PoolParticipant,
- * updates Order status (PARTIALLY_CANCELLED / CANCELLED), creates a deduplicated
- * Refund request in integer paise if a captured payment exists, and records AuditLog.
+ * Participant-specific partial order item cancellation with lifecycle policy enforcement,
+ * idempotency protection, CancellationRequest tracking, deduplicated Refund creation
+ * (always REQUESTED — never COMPLETED before Razorpay confirmation), and notifications.
  */
 export const cancelOrderItem = asyncHandler(async (req, res) => {
   const { itemId } = req.params;
@@ -452,26 +560,127 @@ export const cancelOrderItem = asyncHandler(async (req, res) => {
   }
   const data = parseOrThrow(cancelOrderItemSchema, req.body);
 
+  if (data.idempotencyKey && typeof CancellationRequest.findOne === 'function') {
+    const existingByKey = await CancellationRequest.findOne({
+      idempotencyKey: data.idempotencyKey,
+    }).lean();
+    if (existingByKey) {
+      return res.status(200).json({
+        success: true,
+        idempotentReplay: true,
+        data: { cancellationRequest: existingByKey },
+      });
+    }
+  }
+
   const result = await runInTransaction(async (session) => {
     const item = await withSession(OrderItem.findById(itemId), session);
     if (!item) {
       throw ApiError.notFound('Order item not found', 'ORDER_ITEM_NOT_FOUND');
     }
 
-    const isAdmin = [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(req.user.role);
-    if (!isAdmin && String(item.userId) !== String(req.user._id)) {
-      throw ApiError.forbidden('You do not own this order item');
+    const order = await withSession(Order.findById(item.orderId), session);
+    const payment = await withSession(
+      Payment.findOne({
+        participantId: item.participantId,
+        status: {
+          $in: [PAYMENT_STATUSES.CAPTURED, PAYMENT_STATUSES.PARTIALLY_REFUNDED],
+        },
+      }),
+      session
+    );
+
+    const priorRefunds = payment
+      ? await withSession(
+          Refund.find({
+            paymentId: payment._id,
+            status: { $in: ACTIVE_REFUND_STATUSES },
+          }),
+          session
+        )
+      : [];
+    const alreadyClaimed = Array.isArray(priorRefunds)
+      ? priorRefunds.reduce((sum, r) => sum + (r.amountPaise || 0), 0)
+      : 0;
+
+    const eligibility = evaluateOrderItemCancellationEligibility({
+      item,
+      order,
+      payment,
+      alreadyRefundedPaise: alreadyClaimed,
+      userRole: req.user.role,
+      userId: req.user._id,
+    });
+
+    if (!eligibility.allowed) {
+      const status = eligibility.code === 'NOT_AUTHORIZED' ? 403 : 409;
+      throw new ApiError(status, eligibility.message, { code: eligibility.code });
     }
 
-    if (item.fulfillmentStatus === FULFILLMENT_STATUSES.CANCELLED || item.cancelledAt) {
-      throw ApiError.conflict('This order item is already cancelled', 'ALREADY_CANCELLED');
-    }
+    const refundPreview = eligibility.refundPreview || {};
+    const eligiblePaise = refundPreview.refundablePaise || 0;
 
-    if (NON_CANCELLABLE_STATUSES.includes(item.fulfillmentStatus)) {
-      throw ApiError.conflict(
-        `Cannot cancel item in status ${item.fulfillmentStatus}`,
-        'ITEM_NOT_CANCELLABLE'
-      );
+    // Tickets already issued, retailer-confirmed orders, or processing items require manual review
+    if (eligibility.requiresManualReview) {
+      if (typeof CancellationRequest.findOne === 'function') {
+        const pendingDup = await withSession(
+          CancellationRequest.findOne({
+            targetType: CANCELLATION_TARGET_TYPES.ORDER_ITEM,
+            targetId: item._id,
+            status: CANCELLATION_STATUSES.PENDING_REVIEW,
+          }),
+          session
+        );
+        if (pendingDup) {
+          return { item, order, refund: null, cancellationRequest: pendingDup, requiresManualReview: true, idempotentReplay: true };
+        }
+      }
+
+      const cancellationRequest =
+        typeof CancellationRequest.create === 'function'
+          ? await CancellationRequest.create({
+              targetType: CANCELLATION_TARGET_TYPES.ORDER_ITEM,
+              targetId: item._id,
+              poolId: item.poolId,
+              orderId: item.orderId,
+              orderItemId: item._id,
+              participantId: item.participantId,
+              paymentId: payment?._id || null,
+              requestedBy: req.user._id,
+              requestedByRole: req.user.role,
+              reasonCode: data.reasonCode,
+              reason: data.reason,
+              status: CANCELLATION_STATUSES.PENDING_REVIEW,
+              requiresManualReview: true,
+              retailerCancellationRequired: eligibility.retailerVerificationRequired,
+              pricingSnapshot: {
+                paidPaise: refundPreview.paidPaise || 0,
+                discountPaise: refundPreview.discountPaise || 0,
+                taxPaise: refundPreview.taxPaise || 0,
+                shippingPaise: refundPreview.shippingPaise || 0,
+                platformFeePaise: refundPreview.platformFeePaise || 0,
+                nonRefundableFeePaise: refundPreview.nonRefundableFeePaise || 0,
+                refundablePaise: eligiblePaise,
+              },
+              ...(data.idempotencyKey ? { idempotencyKey: data.idempotencyKey } : {}),
+            })
+          : null;
+
+      await recordAuditLog({
+        req,
+        actorId: req.user._id,
+        actorRole: req.user.role,
+        action: 'ORDER_ITEM_CANCELLATION_REQUESTED',
+        entityType: 'OrderItem',
+        entityId: item._id,
+        metadata: {
+          reasonCode: data.reasonCode,
+          reason: data.reason,
+          policyType: eligibility.policyType,
+        },
+      });
+
+      return { item, order, refund: null, cancellationRequest, requiresManualReview: true, eligibility };
     }
 
     const now = new Date();
@@ -498,8 +707,6 @@ export const cancelOrderItem = asyncHandler(async (req, res) => {
       await participant.save();
     }
 
-    // Update master order status
-    const order = await withSession(Order.findById(item.orderId), session);
     const siblingItems = await withSession(OrderItem.find({ orderId: item.orderId }), session);
     const allCancelled =
       Array.isArray(siblingItems) &&
@@ -516,63 +723,54 @@ export const cancelOrderItem = asyncHandler(async (req, res) => {
     const existingItemRefund = await withSession(
       Refund.findOne({
         orderItemId: item._id,
-        status: {
-          $in: [
-            REFUND_STATUSES.REQUESTED,
-            REFUND_STATUSES.APPROVED,
-            REFUND_STATUSES.PROCESSING,
-            REFUND_STATUSES.COMPLETED,
-          ],
-        },
+        status: { $in: ACTIVE_REFUND_STATUSES },
       }),
       session
     );
 
-    if (!existingItemRefund) {
-      const payment = await withSession(
-        Payment.findOne({
-          participantId: item.participantId,
-          status: {
-            $in: [PAYMENT_STATUSES.CAPTURED, PAYMENT_STATUSES.PARTIALLY_REFUNDED],
-          },
-        }),
-        session
-      );
-
-      if (payment) {
-        const priorRefunds = await withSession(
-          Refund.find({
-            paymentId: payment._id,
-            status: {
-              $in: [
-                REFUND_STATUSES.REQUESTED,
-                REFUND_STATUSES.APPROVED,
-                REFUND_STATUSES.PROCESSING,
-                REFUND_STATUSES.COMPLETED,
-              ],
-            },
-          }),
-          session
-        );
-        const alreadyClaimed = Array.isArray(priorRefunds)
-          ? priorRefunds.reduce((sum, r) => sum + (r.amountPaise || 0), 0)
-          : 0;
-        const remainingPaise = Math.max(0, payment.amountPaise - alreadyClaimed);
-        const eligiblePaise = Math.min(item.payablePaise, remainingPaise);
-
-        if (eligiblePaise > 0) {
-          refund = await Refund.create({
-            paymentId: payment._id,
-            poolId: item.poolId,
-            userId: item.userId,
-            orderItemId: item._id,
-            amountPaise: eligiblePaise,
-            reason: `Order item cancelled: ${data.reason}`,
-            status: REFUND_STATUSES.REQUESTED,
-          });
-        }
-      }
+    if (!existingItemRefund && payment && eligiblePaise > 0) {
+      refund = await Refund.create({
+        paymentId: payment._id,
+        poolId: item.poolId,
+        userId: item.userId,
+        orderItemId: item._id,
+        amountPaise: eligiblePaise,
+        nonRefundableFeePaise: refundPreview.nonRefundableFeePaise || 0,
+        reason: `Order item cancelled: ${data.reason}`,
+        status: REFUND_STATUSES.REQUESTED,
+        idempotencyKey: `item_cancel_${item._id}`,
+      });
     }
+
+    const cancellationRequest =
+      typeof CancellationRequest.create === 'function'
+        ? await CancellationRequest.create({
+            targetType: CANCELLATION_TARGET_TYPES.ORDER_ITEM,
+            targetId: item._id,
+            poolId: item.poolId,
+            orderId: item.orderId,
+            orderItemId: item._id,
+            participantId: item.participantId,
+            paymentId: payment?._id || null,
+            refundId: refund?._id || null,
+            requestedBy: req.user._id,
+            requestedByRole: req.user.role,
+            reasonCode: data.reasonCode,
+            reason: data.reason,
+            status: CANCELLATION_STATUSES.COMPLETED,
+            requiresManualReview: false,
+            pricingSnapshot: {
+              paidPaise: refundPreview.paidPaise || 0,
+              discountPaise: refundPreview.discountPaise || 0,
+              taxPaise: refundPreview.taxPaise || 0,
+              shippingPaise: refundPreview.shippingPaise || 0,
+              platformFeePaise: refundPreview.platformFeePaise || 0,
+              nonRefundableFeePaise: refundPreview.nonRefundableFeePaise || 0,
+              refundablePaise: eligiblePaise,
+            },
+            ...(data.idempotencyKey ? { idempotencyKey: data.idempotencyKey } : {}),
+          })
+        : null;
 
     await recordAuditLog({
       req,
@@ -587,14 +785,253 @@ export const cancelOrderItem = asyncHandler(async (req, res) => {
         refundId: refund ? String(refund._id) : null,
         refundAmountPaise: refund?.amountPaise ?? 0,
       },
-      metadata: { reason: data.reason },
+      metadata: { reasonCode: data.reasonCode, reason: data.reason },
     });
 
-    return { item, order, refund };
+    return { item, order, refund, cancellationRequest, requiresManualReview: false };
   });
 
-  res.status(200).json({
+  if (result.requiresManualReview && !result.idempotentReplay) {
+    await notifyUsers({
+      userIds: [result.item.userId],
+      type: 'CANCELLATION_REQUESTED',
+      title: `Cancellation under review: ${result.item.titleSnapshot}`,
+      message: result.eligibility?.message || 'Your cancellation request is pending manual review.',
+      ctaLabel: 'View Orders',
+      ctaPath: '/orders',
+      data: { orderItemId: String(result.item._id) },
+    });
+    return res.status(202).json({ success: true, data: result });
+  }
+
+  if (!result.idempotentReplay) {
+    await notifyUsers({
+      userIds: [result.item.userId],
+      type: 'ORDER_CANCELLED',
+      title: `Item cancelled: ${result.item.titleSnapshot}`,
+      message: result.refund
+        ? `Your item "${result.item.titleSnapshot}" was cancelled. A refund request of ₹${(
+            result.refund.amountPaise / 100
+          ).toFixed(2)} is pending processing.`
+        : `Your item "${result.item.titleSnapshot}" was cancelled.`,
+      ctaLabel: 'View Payments & Refunds',
+      ctaPath: '/payments',
+      data: {
+        orderItemId: String(result.item._id),
+        refundId: result.refund ? String(result.refund._id) : '',
+      },
+    });
+  }
+
+  return res.status(200).json({
     success: true,
     data: result,
+  });
+});
+
+/**
+ * Cancels all eligible owned items in a master order (full order cancellation).
+ * Refuses if any active owned item is SHIPPED, OUT_FOR_DELIVERY, or DELIVERED.
+ */
+export const cancelOrder = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw ApiError.badRequest('Invalid order id', null, 'INVALID_ID');
+  }
+  const data = parseOrThrow(cancelOrderSchema, req.body);
+
+  const order = await Order.findById(id);
+  if (!order) throw ApiError.notFound('Order not found', 'ORDER_NOT_FOUND');
+
+  const items = await OrderItem.find({ orderId: order._id });
+  const isAdmin = [USER_ROLES.ADMIN, USER_ROLES.SUPER_ADMIN].includes(req.user.role);
+  const targetItems = (items || []).filter(
+    (i) =>
+      i.fulfillmentStatus !== FULFILLMENT_STATUSES.CANCELLED &&
+      !i.cancelledAt &&
+      (isAdmin || String(i.userId) === String(req.user._id))
+  );
+
+  if (targetItems.length === 0) {
+    const ownsAny = isAdmin || (items || []).some((i) => String(i.userId) === String(req.user._id));
+    if (!ownsAny) throw ApiError.forbidden('You do not have access to cancel this order');
+    throw ApiError.conflict('No cancellable items remain in this order', 'ALREADY_CANCELLED');
+  }
+
+  const participantIds = [...new Set(targetItems.map((i) => String(i.participantId)))];
+  const payments =
+    typeof Payment.find === 'function'
+      ? await Payment.find({
+          participantId: { $in: participantIds },
+          status: { $in: [PAYMENT_STATUSES.CAPTURED, PAYMENT_STATUSES.PARTIALLY_REFUNDED] },
+        }).lean()
+      : [];
+  const paymentsByParticipant = new Map((payments || []).map((p) => [String(p.participantId), p]));
+  const paymentIds = (payments || []).map((p) => p._id);
+  const priorRefunds =
+    paymentIds.length > 0
+      ? await Refund.find({ paymentId: { $in: paymentIds }, status: { $in: ACTIVE_REFUND_STATUSES } }).lean()
+      : [];
+  const refundedByPayment = new Map();
+  for (const r of priorRefunds || []) {
+    const k = String(r.paymentId);
+    refundedByPayment.set(k, (refundedByPayment.get(k) || 0) + (r.amountPaise || 0));
+  }
+
+  const eligibility = evaluateOrderCancellationEligibility({
+    order,
+    items: items || [],
+    paymentsByParticipant,
+    refundedByPayment,
+    userRole: req.user.role,
+    userId: req.user._id,
+  });
+
+  if (!eligibility.allowed) {
+    const status = eligibility.code === 'NOT_AUTHORIZED' ? 403 : 409;
+    throw new ApiError(status, eligibility.message, { code: eligibility.code });
+  }
+
+  if (eligibility.requiresManualReview) {
+    const cancellationRequest = await CancellationRequest.create({
+      targetType: CANCELLATION_TARGET_TYPES.ORDER,
+      targetId: order._id,
+      poolId: order.poolId,
+      orderId: order._id,
+      requestedBy: req.user._id,
+      requestedByRole: req.user.role,
+      reasonCode: data.reasonCode,
+      reason: data.reason,
+      status: CANCELLATION_STATUSES.PENDING_REVIEW,
+      requiresManualReview: true,
+      retailerCancellationRequired: eligibility.retailerVerificationRequired,
+      pricingSnapshot: {
+        paidPaise: eligibility.refundPreview?.paidPaise || 0,
+        nonRefundableFeePaise: eligibility.refundPreview?.nonRefundableFeePaise || 0,
+        refundablePaise: eligibility.refundPreview?.refundablePaise || 0,
+      },
+      ...(data.idempotencyKey ? { idempotencyKey: data.idempotencyKey } : {}),
+    });
+
+    await notifyUsers({
+      userIds: [...new Set(targetItems.map((i) => i.userId))],
+      type: 'CANCELLATION_REQUESTED',
+      title: `Order cancellation requested: ${order.orderNumber}`,
+      message: eligibility.message,
+      ctaLabel: 'View Orders',
+      ctaPath: '/orders',
+      data: { orderId: String(order._id), orderNumber: order.orderNumber },
+    });
+
+    return res.status(202).json({
+      success: true,
+      data: { order, cancellationRequest, requiresManualReview: true },
+    });
+  }
+
+  const now = new Date();
+  const createdRefunds = [];
+
+  for (const item of targetItems) {
+    item.fulfillmentStatus = FULFILLMENT_STATUSES.CANCELLED;
+    item.cancelledAt = now;
+    await item.save();
+
+    const ful = await Fulfillment.findOne({ orderItemId: item._id });
+    if (ful) {
+      ful.status = FULFILLMENT_STATUSES.CANCELLED;
+      ful.history.push({
+        status: FULFILLMENT_STATUSES.CANCELLED,
+        note: `Order cancelled: ${data.reason}`,
+        updatedBy: req.user._id,
+        at: now,
+      });
+      await ful.save();
+    }
+
+    const part = await PoolParticipant.findById(item.participantId);
+    if (part && part.status !== PARTICIPANT_STATUSES.CANCELLED) {
+      part.status = PARTICIPANT_STATUSES.CANCELLED;
+      part.cancelledAt = now;
+      await part.save();
+    }
+
+    const payment = paymentsByParticipant.get(String(item.participantId));
+    if (payment) {
+      const existingItemRefund = await Refund.findOne({
+        orderItemId: item._id,
+        status: { $in: ACTIVE_REFUND_STATUSES },
+      });
+      const already = refundedByPayment.get(String(payment._id)) || 0;
+      const eligiblePaise = Math.min(item.payablePaise, Math.max(0, payment.amountPaise - already));
+      if (!existingItemRefund && eligiblePaise > 0) {
+        const refund = await Refund.create({
+          paymentId: payment._id,
+          poolId: item.poolId,
+          userId: item.userId,
+          orderItemId: item._id,
+          amountPaise: eligiblePaise,
+          reason: `Order ${order.orderNumber} cancelled: ${data.reason}`,
+          status: REFUND_STATUSES.REQUESTED,
+          idempotencyKey: `item_cancel_${item._id}`,
+        });
+        createdRefunds.push(refund);
+        refundedByPayment.set(String(payment._id), already + eligiblePaise);
+      }
+    }
+  }
+
+  const allCancelled = (items || []).every(
+    (i) => i.fulfillmentStatus === FULFILLMENT_STATUSES.CANCELLED || i.cancelledAt
+  );
+  order.status = allCancelled ? ORDER_STATUSES.CANCELLED : ORDER_STATUSES.PARTIALLY_CANCELLED;
+  await order.save();
+
+  const cancellationRequest = await CancellationRequest.create({
+    targetType: CANCELLATION_TARGET_TYPES.ORDER,
+    targetId: order._id,
+    poolId: order.poolId,
+    orderId: order._id,
+    requestedBy: req.user._id,
+    requestedByRole: req.user.role,
+    reasonCode: data.reasonCode,
+    reason: data.reason,
+    status: CANCELLATION_STATUSES.COMPLETED,
+    requiresManualReview: false,
+    pricingSnapshot: {
+      paidPaise: eligibility.refundPreview?.paidPaise || 0,
+      nonRefundableFeePaise: eligibility.refundPreview?.nonRefundableFeePaise || 0,
+      refundablePaise: eligibility.refundPreview?.refundablePaise || 0,
+    },
+    ...(data.idempotencyKey ? { idempotencyKey: data.idempotencyKey } : {}),
+  });
+
+  await recordAuditLog({
+    req,
+    actorId: req.user._id,
+    actorRole: req.user.role,
+    action: 'ORDER_CANCELLED',
+    entityType: 'Order',
+    entityId: order._id,
+    afterState: { status: order.status, cancelledItemCount: targetItems.length },
+    metadata: { reasonCode: data.reasonCode, reason: data.reason },
+  });
+
+  await notifyUsers({
+    userIds: [...new Set(targetItems.map((i) => i.userId))],
+    type: 'ORDER_CANCELLED',
+    title: `Order cancelled: ${order.orderNumber}`,
+    message:
+      createdRefunds.length > 0
+        ? `Order ${order.orderNumber} was cancelled. ${createdRefunds.length} refund request(s) are pending processing.`
+        : `Order ${order.orderNumber} was cancelled.`,
+    ctaLabel: 'View Payments & Refunds',
+    ctaPath: '/payments',
+    data: { orderId: String(order._id), orderNumber: order.orderNumber },
+  });
+
+  return res.status(200).json({
+    success: true,
+    data: { order, cancelledItems: targetItems, refunds: createdRefunds, cancellationRequest },
   });
 });
