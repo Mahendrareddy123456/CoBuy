@@ -33,6 +33,8 @@ export function SplitDetailsPage() {
   const [joinMode, setJoinMode] = useState('custom');
   const [customJoin, setCustomJoin] = useState({ title: '', brand: '', priceRupees: '' });
   const [actionStatus, setActionStatus] = useState({ loading: false, ok: '', err: '' });
+  const [cancelModalOpen, setCancelModalOpen] = useState(false);
+  const [selectedRemoveParticipantId, setSelectedRemoveParticipantId] = useState('');
 
   useEffect(() => {
     dispatch(fetchPoolDetail(idOrCode));
@@ -211,11 +213,54 @@ export function SplitDetailsPage() {
     }
   };
 
-  const handleCancel = async () => {
+  const otherParticipants = participants.filter(
+    (p) => !p.isCreator && String(p.userId) !== String(pool.creatorId)
+  );
+
+  const openCancelModal = () => {
+    setSelectedRemoveParticipantId(otherParticipants[0]?._id || '');
+    setCancelModalOpen(true);
+  };
+
+  const handleCancelWithPerson = async () => {
+    const targetId = selectedRemoveParticipantId || otherParticipants[0]?._id;
+    if (!targetId) return;
     setActionStatus({ loading: true, ok: '', err: '' });
     try {
-      await apiClient.post(`/pools/${pool._id}/cancel`);
-      setActionStatus({ loading: false, ok: 'Pool cancelled and reservations released.', err: '' });
+      await apiClient.post(`/pools/${pool._id}/participants/${targetId}/remove`);
+      setCancelModalOpen(false);
+      setActionStatus({
+        loading: false,
+        ok: 'Cancelled with the partner. Your pool is open again for someone else.',
+        err: '',
+      });
+      dispatch(fetchPoolDetail(idOrCode));
+    } catch (err) {
+      setActionStatus({ loading: false, ok: '', err: err.message });
+    }
+  };
+
+  const handleDeletePoolCompletely = async () => {
+    setActionStatus({ loading: true, ok: '', err: '' });
+    try {
+      await apiClient.delete(`/pools/${pool._id}`);
+      setCancelModalOpen(false);
+      navigate('/my-splits');
+    } catch (err) {
+      setActionStatus({ loading: false, ok: '', err: err.message });
+    }
+  };
+
+  const handleLeavePool = async () => {
+    setActionStatus({ loading: true, ok: '', err: '' });
+    try {
+      await apiClient.post(`/pools/${pool._id}/leave`);
+      setCancelModalOpen(false);
+      setActionStatus({
+        loading: false,
+        ok: 'You left this split. The pool is now open for someone else.',
+        err: '',
+      });
       dispatch(fetchPoolDetail(idOrCode));
     } catch (err) {
       setActionStatus({ loading: false, ok: '', err: err.message });
@@ -398,9 +443,22 @@ export function SplitDetailsPage() {
                 </Link>
               </div>
             ) : alreadyJoined ? (
-              <p className="mt-3 rounded-xl bg-emerald-50 p-3 text-sm font-medium text-emerald-800">
-                You are already participating in this pool.
-              </p>
+              <div className="mt-3 space-y-3">
+                <p className="rounded-xl bg-emerald-50 p-3 text-sm font-medium text-emerald-800">
+                  You are already participating in this pool.
+                </p>
+                {!isCreator && ['OPEN', 'FULL'].includes(pool.status) ? (
+                  <button
+                    type="button"
+                    onClick={openCancelModal}
+                    disabled={actionStatus.loading}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                  >
+                    <XCircle className="h-4 w-4" aria-hidden="true" />
+                    Cancel Split
+                  </button>
+                ) : null}
+              </div>
             ) : pool.status !== 'OPEN' ? (
               <p className="mt-3 text-sm text-slate-600">
                 This pool is currently <strong>{pool.status}</strong> and not accepting new joins.
@@ -523,7 +581,7 @@ export function SplitDetailsPage() {
               </button>
               <button
                 type="button"
-                onClick={handleCancel}
+                onClick={openCancelModal}
                 disabled={actionStatus.loading}
                 className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-100"
               >
@@ -534,6 +592,146 @@ export function SplitDetailsPage() {
           ) : null}
         </aside>
       </div>
+
+      {cancelModalOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cancel-pool-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+            {isCreator ? (
+              otherParticipants.length === 0 ? (
+                <>
+                  <h2 id="cancel-pool-modal-title" className="text-lg font-bold text-slate-900">
+                    Confirm delete from pool
+                  </h2>
+                  <p className="text-sm text-slate-600">
+                    No one else has joined this pool yet. Confirming will permanently delete this
+                    pool.
+                  </p>
+                  <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+                    <button
+                      type="button"
+                      disabled={actionStatus.loading}
+                      onClick={() => setCancelModalOpen(false)}
+                      className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Keep Pool
+                    </button>
+                    <button
+                      type="button"
+                      disabled={actionStatus.loading}
+                      onClick={handleDeletePoolCompletely}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      {actionStatus.loading ? 'Deleting…' : 'Confirm Delete'}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <h2 id="cancel-pool-modal-title" className="text-lg font-bold text-slate-900">
+                    How would you like to cancel?
+                  </h2>
+                  <p className="text-sm text-slate-600">
+                    Choose whether to cancel only with the joined partner or delete the pool
+                    completely.
+                  </p>
+
+                  {otherParticipants.length > 1 ? (
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Select partner to remove
+                      <select
+                        value={selectedRemoveParticipantId}
+                        onChange={(e) => setSelectedRemoveParticipantId(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm"
+                      >
+                        {otherParticipants.map((p, idx) => (
+                          <option key={p._id} value={p._id}>
+                            Participant {idx + 1} — {formatINR((p.originalValuePaise || 0) * (p.quantity || 1))}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
+
+                  <div className="space-y-2.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={actionStatus.loading}
+                      onClick={handleCancelWithPerson}
+                      className="w-full rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-left transition hover:bg-amber-100 disabled:opacity-50"
+                    >
+                      <span className="block text-sm font-bold text-amber-900">
+                        1. Cancel with the person
+                      </span>
+                      <span className="block text-xs text-amber-800">
+                        Remove the joined partner and keep your pool open for someone else.
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={actionStatus.loading}
+                      onClick={handleDeletePoolCompletely}
+                      className="w-full rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-left transition hover:bg-rose-100 disabled:opacity-50"
+                    >
+                      <span className="block text-sm font-bold text-rose-900">
+                        2. Completely from the pool
+                      </span>
+                      <span className="block text-xs text-rose-800">
+                        Delete this pool completely for everyone and notify participants.
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={actionStatus.loading}
+                      onClick={() => setCancelModalOpen(false)}
+                      className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Go Back
+                    </button>
+                  </div>
+                </>
+              )
+            ) : (
+              <>
+                <h2 id="cancel-pool-modal-title" className="text-lg font-bold text-slate-900">
+                  Cancel your split?
+                </h2>
+                <p className="text-sm text-slate-600">
+                  Cancel with the host and leave this pool. Your slot will reopen for someone else.
+                  Only the pool creator can delete the entire pool.
+                </p>
+                <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+                  <button
+                    type="button"
+                    disabled={actionStatus.loading}
+                    onClick={() => setCancelModalOpen(false)}
+                    className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Keep Split
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionStatus.loading}
+                    onClick={handleLeavePool}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    {actionStatus.loading ? 'Leaving…' : 'Cancel with Host'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

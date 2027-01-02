@@ -15,6 +15,7 @@ import {
   Offer,
   Pool,
   PoolEvent,
+  PoolMessage,
   PoolParticipant,
   Product,
   User,
@@ -26,6 +27,7 @@ import { computePoolPricing } from '../../services/pricing.service.js';
 import { emitToPool, SOCKET_EVENTS } from '../../sockets/index.js';
 import { recordAuditLog } from '../../services/audit.service.js';
 import { buildPoolPath, notifyUsers } from '../../services/notification.service.js';
+import { removePoolCascade } from '../../services/poolCleanup.service.js';
 import {
   createPoolSchema,
   createRequirementPoolSchema,
@@ -996,5 +998,259 @@ export const cancelPool = asyncHandler(async (req, res) => {
   res.status(200).json({
     success: true,
     data: { pool },
+  });
+});
+
+async function detachParticipantAndReopen({ pool, participant, actorId, eventType, session }) {
+  await withSession(PoolParticipant.deleteOne({ _id: participant._id }), session);
+  await withSession(
+    InventoryReservation.updateMany(
+      { poolId: pool._id, participantId: participant._id, status: 'RESERVED' },
+      { $set: { status: 'RELEASED' } }
+    ),
+    session
+  );
+
+  const remaining = await withSession(PoolParticipant.find({ poolId: pool._id }), session);
+  const remainingList = Array.isArray(remaining) ? remaining : [];
+  const prevStatus = pool.status;
+
+  pool.currentParticipants = Math.max(1, remainingList.length || 1);
+  if (pool.status === POOL_STATUSES.FULL && pool.currentParticipants < pool.maxParticipants) {
+    pool.status = POOL_STATUSES.OPEN;
+  }
+
+  if (remainingList.length <= 1) {
+    const solo = remainingList[0];
+    pool.estimatedOriginalTotalPaise = solo
+      ? (solo.originalValuePaise || 0) * (solo.quantity || 1)
+      : 0;
+    pool.estimatedSavingsPaise = 0;
+    if (typeof PoolMessage.deleteMany === 'function') {
+      await withSession(PoolMessage.deleteMany({ poolId: pool._id }), session);
+    }
+  } else {
+    const offer = await withSession(Offer.findById(pool.offerId), session);
+    const pricing = offer ? computePoolPricing({ offer, participants: remainingList }) : null;
+    if (pricing) {
+      pool.estimatedOriginalTotalPaise = pricing.totalOriginalPaise;
+      pool.estimatedSavingsPaise = pricing.totalSavingsPaise;
+    }
+  }
+
+  pool.version = (pool.version || 0) + 1;
+  await pool.save();
+
+  await PoolEvent.create({
+    poolId: pool._id,
+    eventType,
+    actorId,
+    fromStatus: prevStatus,
+    toStatus: pool.status,
+    metadata: {
+      removedParticipantId: String(participant._id),
+      removedUserId: String(participant.userId),
+      currentParticipants: pool.currentParticipants,
+    },
+  });
+
+  return { pool, remainingCount: remainingList.length };
+}
+
+/**
+ * Option 1 for Host: Cancel with a specific partner while keeping the pool OPEN.
+ */
+export const removePartnerFromPool = asyncHandler(async (req, res) => {
+  const { id, participantId } = req.params;
+  if (!mongoose.isValidObjectId(id) || !mongoose.isValidObjectId(participantId)) {
+    throw ApiError.badRequest('Invalid pool or participant id', null, 'INVALID_ID');
+  }
+
+  const outcome = await runInTransaction(async (session) => {
+    const pool = await withSession(Pool.findById(id), session);
+    if (!pool) {
+      throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
+    }
+    if (String(pool.creatorId) !== String(req.user._id)) {
+      throw ApiError.forbidden('Only the pool creator can remove a partner');
+    }
+    if (![POOL_STATUSES.OPEN, POOL_STATUSES.FULL].includes(pool.status)) {
+      throw ApiError.conflict(
+        `Cannot remove a partner while pool is ${pool.status}`,
+        'POOL_NOT_MODIFIABLE'
+      );
+    }
+
+    const participant = await withSession(
+      PoolParticipant.findOne({ _id: participantId, poolId: pool._id }),
+      session
+    );
+    if (!participant) {
+      throw ApiError.notFound('Participant not found in this pool', 'PARTICIPANT_NOT_FOUND');
+    }
+    if (participant.isCreator || String(participant.userId) === String(pool.creatorId)) {
+      throw ApiError.badRequest(
+        'Use Delete Pool to cancel completely as the pool creator',
+        null,
+        'CANNOT_REMOVE_CREATOR'
+      );
+    }
+
+    const removedUserId = participant.userId;
+    const updated = await detachParticipantAndReopen({
+      pool,
+      participant,
+      actorId: req.user._id,
+      eventType: 'PARTICIPANT_REMOVED',
+      session,
+    });
+    return { ...updated, removedUserId };
+  });
+
+  emitToPool(String(outcome.pool._id), SOCKET_EVENTS.CAPACITY_UPDATED, {
+    poolId: String(outcome.pool._id),
+    currentParticipants: outcome.pool.currentParticipants,
+    maxParticipants: outcome.pool.maxParticipants,
+    status: outcome.pool.status,
+  });
+
+  await notifyUsers({
+    userIds: [outcome.removedUserId],
+    type: 'PARTICIPANT_REMOVED',
+    title: `Split cancelled with partner: ${outcome.pool.title}`,
+    message: `The host cancelled the split with you for "${outcome.pool.title}" (${outcome.pool.retailer}). You can browse other splits anytime.`,
+    ctaLabel: 'Browse Live Feed',
+    ctaPath: '/feed',
+    data: { poolId: String(outcome.pool._id), shareCode: outcome.pool.shareCode || '' },
+  });
+
+  res.status(200).json({
+    success: true,
+    data: { pool: outcome.pool },
+  });
+});
+
+/**
+ * Joined (non-creator) participant leaves an OPEN or FULL pool, reopening their slot.
+ */
+export const leavePool = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw ApiError.badRequest('Invalid pool id', null, 'INVALID_ID');
+  }
+
+  const outcome = await runInTransaction(async (session) => {
+    const pool = await withSession(Pool.findById(id), session);
+    if (!pool) {
+      throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
+    }
+    if (String(pool.creatorId) === String(req.user._id)) {
+      throw ApiError.badRequest(
+        'Pool creator must either remove a partner or delete the pool completely',
+        null,
+        'CREATOR_CANNOT_LEAVE'
+      );
+    }
+    if (![POOL_STATUSES.OPEN, POOL_STATUSES.FULL].includes(pool.status)) {
+      throw ApiError.conflict(
+        `Cannot leave a pool while status is ${pool.status}`,
+        'POOL_NOT_MODIFIABLE'
+      );
+    }
+
+    const participant = await withSession(
+      PoolParticipant.findOne({ poolId: pool._id, userId: req.user._id }),
+      session
+    );
+    if (!participant) {
+      throw ApiError.notFound('You are not a participant in this pool', 'NOT_IN_POOL');
+    }
+
+    return detachParticipantAndReopen({
+      pool,
+      participant,
+      actorId: req.user._id,
+      eventType: 'PARTICIPANT_LEFT',
+      session,
+    });
+  });
+
+  emitToPool(String(outcome.pool._id), SOCKET_EVENTS.CAPACITY_UPDATED, {
+    poolId: String(outcome.pool._id),
+    currentParticipants: outcome.pool.currentParticipants,
+    maxParticipants: outcome.pool.maxParticipants,
+    status: outcome.pool.status,
+  });
+
+  await notifyUsers({
+    userIds: [outcome.pool.creatorId],
+    excludeUserIds: [req.user._id],
+    type: 'PARTICIPANT_LEFT',
+    title: `Partner left split: ${outcome.pool.title}`,
+    message: `${req.user.name || 'A partner'} left your split. Your pool is open again (${outcome.pool.currentParticipants}/${outcome.pool.maxParticipants}).`,
+    ctaLabel: 'View Split',
+    ctaPath: buildPoolPath(outcome.pool),
+    data: { poolId: String(outcome.pool._id), shareCode: outcome.pool.shareCode || '' },
+  });
+
+  res.status(200).json({
+    success: true,
+    data: { pool: outcome.pool },
+  });
+});
+
+/**
+ * Option 2 for Host (and solo confirm-delete): Completely deletes an OPEN or FULL pool.
+ */
+export const deleteOwnPool = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw ApiError.badRequest('Invalid pool id', null, 'INVALID_ID');
+  }
+
+  const pool = await Pool.findById(id);
+  if (!pool) {
+    throw ApiError.notFound('Pool not found', 'POOL_NOT_FOUND');
+  }
+  if (String(pool.creatorId) !== String(req.user._id)) {
+    throw ApiError.forbidden('Only the pool creator can completely delete this pool');
+  }
+  if (![POOL_STATUSES.OPEN, POOL_STATUSES.FULL].includes(pool.status)) {
+    throw ApiError.conflict(
+      `Cannot delete pool while status is ${pool.status}`,
+      'POOL_NOT_MODIFIABLE'
+    );
+  }
+
+  const existingParticipants = await PoolParticipant.find({ poolId: pool._id }).select('userId').lean();
+  const recipientIds = (existingParticipants || []).map((p) => p.userId);
+
+  const deleted = await runInTransaction((session) =>
+    removePoolCascade({
+      pool,
+      req,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      action: 'POOL_DELETED_BY_HOST',
+      session,
+    })
+  );
+
+  if (recipientIds.length > 0) {
+    await notifyUsers({
+      userIds: recipientIds,
+      excludeUserIds: [req.user._id],
+      type: 'POOL_CANCELLED',
+      title: `Split deleted: ${pool.title}`,
+      message: `The host completely deleted the split "${pool.title}" (${pool.retailer}).`,
+      ctaLabel: 'Browse Live Feed',
+      ctaPath: '/feed',
+      data: { poolId: String(pool._id), shareCode: pool.shareCode || '' },
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    data: { deleted },
   });
 });
